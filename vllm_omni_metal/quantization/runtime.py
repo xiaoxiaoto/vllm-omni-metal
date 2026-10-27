@@ -202,6 +202,10 @@ def model_scope(model, config=None, *, runtime="torch"):
         if type(scope) is not str or not scope or len(scope) > 1024:
             raise ValueError("model quantization scope must be a bounded nonempty string")
         return scope
+    if runtime == "mlx":
+        from .mlx import MLXDenseAdapter
+
+        return MLXDenseAdapter(model).scope(config)
     if runtime != "torch":
         raise NotImplementedError(
             "self-managed runtimes must provide metal_quantization_scope(config)"
@@ -314,6 +318,10 @@ def configure_model_quantization(model, config=None, *, runtime="torch"):
         from .adapter import DenseModelAdapter
 
         applied = DenseModelAdapter(model).apply(profile, scope=scope)
+    elif runtime == "mlx":
+        from .mlx import MLXDenseAdapter
+
+        applied = MLXDenseAdapter(model).apply(profile, scope=scope)
     else:
         raise NotImplementedError(
             "self-managed runtimes must provide apply_metal_quantization_profile(profile, scope=...)"

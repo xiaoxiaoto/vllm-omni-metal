@@ -295,7 +295,8 @@ scope选取，不按模型名；缺失scope、未批准、旧实现/环境/权�
 
 执行入口已接原生runner、Torch diffusion和MLX自管理diffusion；普通nn.Linear、
 TP1未量化vLLM完整dense投影、Diffusers未注册components使用通用适配器。
-MLX自管理对象必须提供显式scope/apply hook，不支持的融合/分片/共享存储合同明确错误。
+普通MLX Module可使用原生MLXDenseAdapter，不透明自管理对象必须提供显式scope/apply hook；
+不支持的融合/分片/共享存储合同明确错误。
 FP16/BF16搜索和执行保留源dtype，FP32只支持identity；不强制转BF16，允许全部identity，
 但不能声称量化收益。私有模型仍自行负责真实执行捕获与整任务质量批准。
 完整接口、managed元数据和hook合同见[通用DynamicEngine](generic-backend.md#通用-dynamicengine-加载合同)。
@@ -615,3 +616,18 @@ Formula测试块均显式导入`CaptureSession`与`DiskCaptures`，私有SeedVR2
 不把该路径记作重新下载源码、完整依赖重装或远端发布。
 
 卸载仅移除确认不再被服务使用的安装器环境或 `brew uninstall vllm-omni-metal`；不删除模型缓存、生成文件或仍被其他项目使用的 vllm-metal。
+
+
+### 基础 MLX provider 的分发边界
+
+wheel 自动包含 `quantization/mlx.py`，并注册
+`vllm_metal.model_optimizers:dynamic_quantization`。源码/curl与Formula安装校验
+均检查此模块；不改变基础vLLM平台注册或默认执行器。原生MLX共享接入需要
+vLLM Metal 的显式加载hook，官方固定0.32原始包没有该新增hook；仅新增provider
+不会让普通安装自动使用它。独立部署通过固定官方commit加审计补丁构建两份
+非editable wheel，保留真实file来源和补丁/源码/RECORD清单。尚未发布到远端。
+
+基础 `VLLM_METAL_*` 与 Omni `VLLM_OMNI_METAL_*` 是不同启用边界，默认均off。
+先在实际最终环境离线捕获、搜索并完成完整任务质量门禁，再制作该环境匹配的批准
+profile。临时测试环境的profile不能迁移冒充最终环境批准；本次没有生产profile。
+重建共享环境会停止依赖模型，必须排空并确认影响后按部署README执行。

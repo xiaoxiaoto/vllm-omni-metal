@@ -106,7 +106,7 @@ for module in ('execution.compat', 'execution.runtime', 'execution.shm_connector
                'ops.mps_attention', 'ops.metal_attention', 'ops.aot_kernels',
                'ops.normalization', 'ops.activation', 'ops.rotary',
                'quantization.linear', 'quantization.engine',
-               'quantization.capture', 'quantization.adapter', 'quantization.runtime',
+               'quantization.capture', 'quantization.adapter', 'quantization.runtime', 'quantization.mlx',
                'ane.cache', 'ane.runtime', 'ane.build', 'ane.projection', 'ane.allocation'):
     import_module(f'vllm_omni_metal.{module}')
 # CPU-only mixed-precision profile contract (no packing or model execution).

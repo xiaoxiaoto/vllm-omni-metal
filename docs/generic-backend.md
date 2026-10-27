@@ -232,7 +232,7 @@ Omni模型、任意融合权重或所有模态已移植，也不是实际整模�
 - Diffusers未注册到Torch模块树的组件从公开 `components` 映射发现，以
   `components.<组件>.<投影>` 命名；替换须写回真实pipeline，不能仅改临时副本。
   自定义不可写组件、非Torch对象或直接Tensor融合执行必须实现显式适配合同。
-- MLX自管理对象须提供 `metal_quantization_scope(config)` 绑定完整执行身份，以及
+- 普通MLX Module可用原生适配；不透明自管理对象须提供 `metal_quantization_scope(config)` 绑定完整执行身份，以及
   `apply_metal_quantization_profile(profile, *, scope)` 返回所有selected投影的字典；
   缺hook明确拒绝，不自动转Torch或CPU。完整scope涵盖原始模型/component权重、
   配置与执行实现，不只是所选层；私有hook负责等价的完整身份绑定。
@@ -842,3 +842,76 @@ VLLM_OMNI_METAL_NATIVE_MODEL=/path/to/local/higgs-checkpoint \
 - 回归 gate：随机 tiny SD 和完整原生合成 pipeline，以及平台/registry/兼容隔离、输入与内存边界、SHM 生命周期。
 
 测试只调整上游 profile 的资源/后端参数，保留 topology/connector/processor。随机小模型不代表大模型质量，WAV 不代表 ASR 或听感通过；未进行生产负载、真实 encoder 模型或高吞吐基准。
+
+
+## 原生 MLX 共享量化
+
+`quantization.mlx` 复用 `quantization.engine` 的 `_audit` / `_select` 双 1% 门禁，
+逐投影以实际原生 MLX 输出作为参考，枚举 W4A16、W8A16 和源 dtype。
+不将 Torch 累加输出作为 MLX 参考，不为 group64 对齐转换源权重。
+普通未量化 Linear 可由实际树中的 dict/list 位置替换；fused/custom Linear、
+直接读取权重的计算路径和不透明 facade 仍需要独立适配，缺失捕获不算支持。
+
+离线 API（`root` 为真实已加载 MLX 模型，`vllm_config` 必须匹配加载时完整配置）：
+
+```python
+from vllm_omni_metal.quantization.mlx import MLXDenseAdapter, MLXDynamicEngine
+
+adapter = MLXDenseAdapter(root)
+scope = adapter.scope(vllm_config)
+# 捕获真实推理中每个候选 Linear 的输入；所有层须覆盖相同的至少4个不同step。
+# captures = {"实际.投影.路径": [(step, native_mlx_activation), ...]}
+result = MLXDynamicEngine.search(adapter, captures, scope=scope)
+# result["profile"]["calibration"]["approved"] 始终为 False。
+# 仅隔离候选诊断可以 require_approved=False；不能用于生产加载。
+applied = adapter.apply(result["profile"], scope=scope, require_approved=False)
+```
+
+搜索不修改模型或 RNG，默认总捕获输入上限64MiB，可显式设置正数
+`max_capture_bytes`。该值不是权重、参考输出或全任务峰值预算。应逐层选择候选并
+先检查资源，不用于承诺任意整模可在给定内存中校准。完整训练不在支持范围。
+搜索没有自动捕获/下载/发布批准、请求期搜索或生产在线切换。
+
+profile 的完整 scope 绑定所有公开 MLX 状态数组的原始字节、模块源码、训练状态、
+公开标量属性、容器结构/标量叶子与执行配置；不透明/私有额外状态需要明确 scope/apply 适配。
+原生 MLX 与 Torch profile 虽共用 schema2 外壳，但环境和descriptor不同，不能
+互换或手工改runtime。source、Python/包位置、实现或环境改变后重新校准。
+生产文件必须绝对路径、当前用户owned0600、非符号链接、4MiB内，并有匹配的
+整任务批准；本地数值通过、全部保留源精度或token相同都不产生批准。
+`seal_profile` 仅重算内容摘要，不判断/授予质量批准。
+
+替换前验证所有descriptor和存储alias，先构造全部量化层，再提交dict/list替换。
+量化层只保存packed/scales/offsets和独立bias；外部引用或编译图仍由调用方清理。
+推理校验dtype/维度及输入输出finite，不还原浮点权重。finite检查会同步，
+`metal_requires_eager=True` 要求调用方保留eager执行；不得为了编译或加速去掉检查。
+未知执行合同明确失败；加载期错误不得继续接受请求。
+
+2026-10-28本次机制验证：真实随机Llama/Qwen3、FP16/BF16四路各6步，
+实际捕获6个MLP投影并均选W8；原投影/权重弱引用释放、推理禁止Torch桥接、
+seed不变、重复生成一致、greedy token一致。完整logits relative L2/scaled max：
+Llama FP16为0.4505%/0.5760%，BF16为0.7292%/1.0204%；Qwen3 FP16为
+0.3915%/0.5561%，BF16为0.7679%/0.8477%。Llama BF16超过1%峰值门槛，
+该候选拒绝；其余只说明随机小模型数值，不是部署任务批准。
+四路都未创建生产批准profile，不宣称H2O、MOSS、OCR质量或性能已通过。
+
+
+本次最终验证命令（使用已配套0.32依赖的Python，从源码根目录执行）：
+
+```bash
+<python> -m pytest -q -m 'not integration'
+VLLM_OMNI_METAL_INTEGRATION=1 PYTORCH_ENABLE_MPS_FALLBACK=0 <python> -m pytest -q \
+  tests/test_quantization.py tests/test_dynamic_quantization.py \
+  tests/test_quantization_runtime.py tests/test_mlx_quantization.py
+<python> -m ruff check .
+<python> -m ruff format --check vllm_omni_metal/quantization/mlx.py \
+  vllm_omni_metal/quantization/runtime.py tests/test_mlx_quantization.py
+```
+
+实际非集成846项通过、320项跳过、451项不在所选marker内；量化相关真实执行288项
+通过。新MLX24项包含scope公开容器标量变更、共享/视图alias、自定义setter提前拒绝、
+非finite、批准文件和源权重释放回归。首次新增模块导入失败、两项审阅回归先红后绿。
+干净源码非editable wheel在独立环境安装，48个随包文件RECORD与最终模块源码一致，
+原生BF16执行与pip check通过；源码/curl和Formula校验列表同步，Shell/Ruby语法通过。
+部署固定commit+补丁的独立wheel也实际完成source/patch/wheel/RECORD校验、原生Metal
+编译与导入、真实entrypoint→MLX推理烟测；H2O共享补丁+原双向补丁组合wheel构建通过。
+完整根启动/共享current切换、真实部署模型推理、Homebrew重装、远端发布均未执行。

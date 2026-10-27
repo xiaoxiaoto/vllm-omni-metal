@@ -43,7 +43,7 @@ dynamic 要求 `VLLM_OMNI_METAL_QUANTIZATION_PROFILE` 为绝对路径、当前�
 
 已接入原生 runner、Torch diffusion 和 MLX 自管理 diffusion 加载入口：
 普通 `nn.Linear`、TP1 未量化 vLLM 全投影以及 Diffusers 未注册 `components`
-使用通用适配器；MLX 自管理对象必须显式提供 scope/apply hook。模型融合算路仍需
+使用通用适配器；普通 MLX Module 可用原生适配，不透明自管理对象须提供 scope/apply hook。模型融合算路仍需
 私有适配；YuE2、Higgs、SeedVR2 和 Qwen-Image 的当前私有 dynamic 适配与校准器
 随各自 Omni wheel 分发，不在通用包注册模型。W4A16／W8A16 使用 MLX affine group64，
 FP16/BF16 保留源 dtype，FP32 只支持 identity；不隐式 cast。
@@ -53,6 +53,31 @@ FP16/BF16 保留源 dtype，FP32 只支持 identity；不隐式 cast。
 [通用 DynamicEngine](docs/generic-backend.md#通用-dynamicengine-加载合同)。
 历史真实 YuE2 单个低敏感 NAR down 投影对照为有损、未证明加速，未批准默认量化；
 完整样本、音频误差和单投影内存口径见[历史实测](docs/generic-backend.md#2026-10-17真实-yue2-选择性-w8a16-对照)。
+
+## 基础 vLLM 与 Omni 的共享优化接入
+
+基础 vLLM Metal 的原生 MLX 路径通过显式 `vllm_metal.model_optimizers`
+entry point 接入共享能力；本包提供 `dynamic_quantization` provider。基础插件必须
+具备 `apply_model_optimizers` 加载入口，单独安装本包不会给官方未接入该入口的
+vLLM Metal 自动安装 hook，也不替换平台注册或 worker。
+
+第一期复用 `DynamicEngine` 的双 1% 误差审计、最小存储选择和 schema2
+批准文件读取合同，增加 `quantization.mlx.MLXDenseAdapter` /
+`MLXDynamicEngine` 原生 MLX 适配。普通 `mlx.nn.Linear` 在加载时替换，推理使用
+`mx.quantized_matmul`，不走逐投影 Torch 桥接；FP16/BF16 不 cast，FP32 只保留。
+不支持共享/绑定参数、重叠视图、LoRA、分布式、speculative 或已量化源组合。
+
+基础 vLLM 使用独立 `VLLM_METAL_MODEL_OPTIMIZERS=dynamic_quantization`、
+`VLLM_METAL_QUANTIZATION=dynamic` 和绝对路径
+`VLLM_METAL_QUANTIZATION_PROFILE`。默认未选择 provider，量化默认 off；
+`VLLM_OMNI_METAL_*` 不会误启基础模型。Omni 自管理 MLX 对象为普通
+`mlx.nn.Module` 时可使用同一原生适配；非 Module facade 仍须显式 scope/apply hook。
+现有 Torch 适配和模型私有批准流程继续保留。
+
+这是共享接入机制，不是任意模型、ANE 或 AOT 全部启用，也不代表已证明提速。
+finite 检查需要同步，原生量化投影声明 `metal_requires_eager=True`，基础插件只让
+包含此标记的 MLP 保持 eager，以保留异常检查；其他 MLP 的编译策略不变。
+部署补丁、校准边界和本次验证见 [共享 MLX 协议](docs/generic-backend.md#原生-mlx-共享量化)。
 
 ## 通用算子优化
 
