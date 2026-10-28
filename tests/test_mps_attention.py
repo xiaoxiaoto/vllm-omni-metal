@@ -129,6 +129,52 @@ def test_matching_native_artifact_is_available():
 
 @pytest.mark.integration
 @MPS
+def test_prefill_does_not_apply_split_scratch_budget():
+    native = mps_attention.get_mps_ops()
+    if native is None:
+        pytest.skip("optional launcher has not been explicitly built")
+    # max_seq_len is a dispatch upper bound; actual data uses only two tokens.
+    # Its hypothetical split workspace exceeds the budget, but prefill does not
+    # allocate one. Keep the physical cache tiny and test the real launcher.
+    q = torch.ones((2, 128, 64), device="mps", dtype=torch.float16)
+    k = torch.ones((2, 1, 64), device="mps", dtype=q.dtype)
+    v = torch.full_like(k, 3)
+    kc = torch.zeros((1, 16, 1, 64), device="mps", dtype=q.dtype)
+    vc = torch.zeros_like(kc)
+    slots = torch.tensor([0, 1], device="mps", dtype=torch.int64)
+    blocks = torch.tensor([[0]], device="mps", dtype=torch.int32)
+    lengths = torch.tensor([2], device="mps", dtype=torch.int32)
+    cu = torch.tensor([0, 2], device="mps", dtype=torch.int32)
+    out = torch.empty_like(q)
+    native.forward(q, k, v, kc, vc, slots, blocks, lengths, cu, out, 5_000_000, 0.125, -1, 0.0, 1)
+    torch.testing.assert_close(out.cpu(), torch.full(q.shape, 3, dtype=q.dtype))
+
+
+@pytest.mark.integration
+@MPS
+def test_split_scratch_budget_rejects_before_kv_write():
+    native = mps_attention.get_mps_ops()
+    if native is None:
+        pytest.skip("optional launcher has not been explicitly built")
+    q = torch.ones((1, 1, 512), device="mps", dtype=torch.float16)
+    k = torch.ones_like(q)
+    kc = torch.zeros((1, 16, 1, 512), device="mps", dtype=q.dtype)
+    vc = torch.zeros_like(kc)
+    slots = torch.tensor([0], device="mps", dtype=torch.int64)
+    blocks = torch.tensor([[0]], device="mps", dtype=torch.int32)
+    lengths = torch.tensor([1], device="mps", dtype=torch.int32)
+    cu = torch.tensor([0, 1], device="mps", dtype=torch.int32)
+    out = torch.empty_like(q)
+    with pytest.raises(RuntimeError, match="scratch exceeds"):
+        native.forward(
+            q, k, k, kc, vc, slots, blocks, lengths, cu, out, 200_000_000, 0.125, -1, 0.0, 1
+        )
+    assert torch.count_nonzero(kc).item() == 0
+    assert torch.count_nonzero(vc).item() == 0
+
+
+@pytest.mark.integration
+@MPS
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
 def test_fresh_native_route_without_mlx_synchronize_or_runtime_build(dtype):
     if mps_attention.get_mps_ops() is None:

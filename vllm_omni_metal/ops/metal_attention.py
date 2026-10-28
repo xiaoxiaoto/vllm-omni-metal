@@ -44,11 +44,20 @@ def paged_attention(query, key, value, cache, metadata, scale, sliding_window, o
     """The caller validates shapes, dtype, strides and the whole batch before cache writes."""
     rows, heads, head_size = query.shape
     max_length = max(metadata.seq_lens)
-    # Use the smallest upstream partition (GQA P256), not just the default P512.
-    partitions = (max_length + 255) // 256
-    scratch_bytes = rows * heads * partitions * (head_size * query.element_size() + 8)
-    if scratch_bytes > 256 * 1024**2:
-        raise ValueError("Metal attention scratch estimate exceeds the 256 MiB per-call budget")
+    import torch
+
+    native = None
+    if query.dtype in (torch.float32, torch.float16, torch.bfloat16):
+        from vllm_omni_metal.ops.mps_attention import get_mps_ops
+
+        native = get_mps_ops()
+    if native is None:
+        # MLX may select a smaller GQA partition. Retain its conservative
+        # protection; the Torch launcher checks its actual split allocation.
+        partitions = (max_length + 255) // 256
+        scratch_bytes = rows * heads * partitions * (head_size * query.element_size() + 8)
+        if scratch_bytes > 256 * 1024**2:
+            raise ValueError("Metal attention scratch estimate exceeds the 256 MiB per-call budget")
     if output is not None:
         validate_output(output, query, key, value, cache)
 
@@ -64,56 +73,50 @@ def paged_attention(query, key, value, cache, metadata, scale, sliding_window, o
             table[pos // cache.shape[2]] * cache.shape[2] + pos % cache.shape[2]
             for pos in range(length - (end - begin), length)
         )
-    import torch
-
-    if query.dtype in (torch.float32, torch.float16, torch.bfloat16):
-        from vllm_omni_metal.ops.mps_attention import get_mps_ops
-
-        native = get_mps_ops()
-        if native is not None:
-            if (
-                max(cache.stride(1), cache.stride(3), heads * head_size, key.shape[1] * head_size)
-                >= 2**31
-            ):
-                raise ValueError("Torch-stream attention strides must fit int32")
-            # Only a contiguous view is accepted by the shader. Other valid layouts
-            # retain the necessary copy, as does the cross-framework bridge below.
-            result = (
-                output.view_as(query)
-                if output is not None and output.is_contiguous()
-                else torch.empty_like(query, memory_format=torch.contiguous_format)
-            )
-            sequences = len(metadata.seq_lens)
-            table_elements = sequences * width
-            # One asynchronous transfer for the int32 metadata; keep copies on the Torch stream.
-            packed = torch.tensor(
-                [block for table in tables for block in table]
-                + metadata.seq_lens
-                + metadata.query_start_loc,
-                dtype=torch.int32,
-            ).to(query.device, non_blocking=True)
-            native.forward(
-                query.contiguous(),
-                key.contiguous(),
-                value.contiguous(),
-                cache[0],
-                cache[1],
-                torch.tensor(slots, dtype=torch.int64).to(query.device, non_blocking=True),
-                packed[:table_elements].view(sequences, width),
-                packed[table_elements : table_elements + sequences],
-                packed[table_elements + sequences :],
-                result,
-                max_length,
-                scale,
-                sliding_window if sliding_window is not None else -1,
-                0.0,
-                1,
-            )
-            if output is not None:
-                if not output.is_contiguous():
-                    output.copy_(result.reshape_as(output))
-                return output
-            return result.reshape(rows, -1)
+    if native is not None:
+        if (
+            max(cache.stride(1), cache.stride(3), heads * head_size, key.shape[1] * head_size)
+            >= 2**31
+        ):
+            raise ValueError("Torch-stream attention strides must fit int32")
+        # Only a contiguous view is accepted by the shader. Other valid layouts
+        # retain the necessary copy, as does the cross-framework bridge below.
+        result = (
+            output.view_as(query)
+            if output is not None and output.is_contiguous()
+            else torch.empty_like(query, memory_format=torch.contiguous_format)
+        )
+        sequences = len(metadata.seq_lens)
+        table_elements = sequences * width
+        # One asynchronous transfer for the int32 metadata; keep copies on the Torch stream.
+        packed = torch.tensor(
+            [block for table in tables for block in table]
+            + metadata.seq_lens
+            + metadata.query_start_loc,
+            dtype=torch.int32,
+        ).to(query.device, non_blocking=True)
+        native.forward(
+            query.contiguous(),
+            key.contiguous(),
+            value.contiguous(),
+            cache[0],
+            cache[1],
+            torch.tensor(slots, dtype=torch.int64).to(query.device, non_blocking=True),
+            packed[:table_elements].view(sequences, width),
+            packed[table_elements : table_elements + sequences],
+            packed[table_elements + sequences :],
+            result,
+            max_length,
+            scale,
+            sliding_window if sliding_window is not None else -1,
+            0.0,
+            1,
+        )
+        if output is not None:
+            if not output.is_contiguous():
+                output.copy_(result.reshape_as(output))
+            return output
+        return result.reshape(rows, -1)
 
     import mlx.core as mx
     from vllm_metal.metal import get_ops

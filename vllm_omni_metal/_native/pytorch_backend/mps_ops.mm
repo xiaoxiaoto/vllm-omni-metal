@@ -182,9 +182,6 @@ class PagedAttention {
     TORCH_CHECK(max_seq_len > 0 && tokens > 0 && heads > 0 && kv_heads > 0 && seqs > 0,
                 "Attention dimensions and maximum sequence length must be positive");
     const int parts = (static_cast<int64_t>(max_seq_len) + kPartitionSize - 1) / kPartitionSize;
-    const int64_t statistics = static_cast<int64_t>(tokens) * heads * parts;
-    TORCH_CHECK(statistics <= kScratchBudget / (head_size * q.element_size() + 8),
-                "MPS attention scratch exceeds 256 MiB per-call budget");
     TORCH_CHECK(k.sizes() == v.sizes() && k.dim() == 3 && k.size(0) == tokens &&
                 k.size(1) == kv_heads && k.size(2) == head_size &&
                 k.stride(2) == 1 && k.stride(1) == head_size &&
@@ -216,6 +213,10 @@ class PagedAttention {
     auto stream = at::mps::getCurrentMPSStream();
     Tensor tmp, sums, maxes;
     if (split) {
+      const int64_t max_statistics = kScratchBudget / (head_size * q.element_size() + 8);
+      TORCH_CHECK(static_cast<int64_t>(tokens) <= max_statistics / heads / parts,
+                  "MPS attention scratch exceeds 256 MiB per-call budget");
+      const int64_t statistics = static_cast<int64_t>(tokens) * heads * parts;
       scratch(stream, q, statistics * head_size, statistics, tmp, sums, maxes);
       reduce = pipeline(
           kernels::paged_reduce_kernel_name(dt, head_size, kPartitionSize));

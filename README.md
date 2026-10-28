@@ -132,6 +132,10 @@ down 的浮点回退。真实 NE 数值烟测不等于模型批准；Higgs、Qwe
 ```
 
 编译产物在用户私有 cache，绑定源文件、Torch 环境及 Python ABI；随后新 worker 的支持域 FP32/FP16/BF16 自动选择 Torch-stream。无匹配产物保留原 bridge；已存在但损坏/不安全的产物明确报错。attention 的元数据异步送入 Torch stream，KV 写读按同一 stream 排序，无 MLX 导入或每层显式 GPU wait；**不代表整个模型没有跨框架操作**，缺少通用 elementwise AOT 时大输入 SwiGLU 仍使用 bridge。
+Torch-stream launcher 仅在实际选择 split decode 时检查 256 MiB 临时空间预算；
+prefill 和非 split 不分配该空间。没有 launcher 的 MLX bridge 仍保留保守预算检查。
+此修复需重新显式构建 launcher 后才能生效，源码变更本身不代表已验证或已部署。
+
 
 M4 Pro、BF16、batch=4、context=2048、16/4 heads、head size=128，20 次同步实测：gather+SDPA 5.936 ms、MLX bridge 0.515 ms、Torch-stream 0.477 ms；相对 bridge 约 **1.08×**，相对原 gather 约 12.45×。仅为指定形状微基准，新路径已验证独立数值对照、KV strides/offset、请求隔离与真实随机模型生成；真实大模型与 M5 NAX 尚未验收。
 

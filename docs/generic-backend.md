@@ -550,11 +550,22 @@ Torch stream，容量不足或 dtype 改变时替换，总持久容量不超过2
 from vllm_omni_metal.diffusion.ops import gated_residual_rms_adaln, qk_norm_rotary
 
 normalized, rounded_residual = gated_residual_rms_adaln(
-    residual, branch, gate, weight, shift, scale, eps,
+    residual,
+    branch,
+    gate,
+    weight,
+    shift,
+    scale,
+    eps,
 )
 query_out, key_out = qk_norm_rotary(
-    query, key, query_weight, key_weight, complex_freqs,
-    query_eps=1e-6, key_eps=1e-6,
+    query,
+    key,
+    query_weight,
+    key_weight,
+    complex_freqs,
+    query_eps=1e-6,
+    key_eps=1e-6,
 )
 ```
 

@@ -118,7 +118,10 @@ def test_native_scratch_budget_covers_small_gqa_partitions_before_initialization
     import sys
     from types import SimpleNamespace
 
+    from vllm_omni_metal.ops import mps_attention
     from vllm_omni_metal.ops.metal_attention import paged_attention
+
+    monkeypatch.setattr(mps_attention, "get_mps_ops", lambda: None)
 
     monkeypatch.setitem(sys.modules, "mlx", None)
     query = torch.empty(1, 32, 128)
