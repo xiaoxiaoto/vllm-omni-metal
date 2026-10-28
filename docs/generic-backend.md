@@ -819,6 +819,7 @@ encoder multimodal 输入、prompt embeddings、auxiliary Talker MTP、logprobs�
 - 逻辑 key 映射为 28 字节物理名，满足 Darwin POSIX SHM 名字限制。
 - 8 字节长度头避免 Darwin page-rounded segment 大小被当成真实序列化数据长度。
 - 明确释放 flock，避免首个 resource tracker 启动时继承描述符造成死锁；消费后 unlink，关闭时回收未消费对象。
+- `cleanup` 返回是否实际 unlink，供上游 `cleanup_prefix` 统计回收数量；同一 key 重复清理返回 false，不影响其他请求。
 
 CPU wheel 的 CUDA capture 查询会抛 dummy-base 错误。`native/compat.py` 仅克隆 MPS 模型实例内含该查询的方法，使用独立 globals 的 Torch view 返回 `capture=false`。没有改动 class、模型模块、全局 `torch.cuda` 或安装源码，且模型代码范围校验继续执行；其他 CUDA API 不被模拟。
 

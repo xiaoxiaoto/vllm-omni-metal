@@ -36,6 +36,24 @@ def test_long_logical_keys_roundtrip_and_cleanup(with_metadata):
         receiver.close()
 
 
+def test_cleanup_prefix_counts_unconsumed_segments_and_isolates_requests():
+    sender = MetalSharedMemoryConnector({})
+    prefix = f"request-{uuid.uuid4().hex}_0_"
+    keys = [f"{prefix}0", f"{prefix}1", f"{prefix}other_0"]
+    try:
+        for key in keys:
+            assert sender.put("0", "1", key, {"value": key})[0]
+        assert sender.cleanup_prefix(prefix) == 2
+        assert sender.cleanup_prefix(prefix) == 0
+        assert sender.get("0", "1", keys[0]) is None
+        assert sender.get("0", "1", keys[1]) is None
+        assert sender.get("0", "1", keys[2])[0] == {"value": keys[2]}
+    finally:
+        for key in keys:
+            sender.cleanup(key)
+        sender.close()
+
+
 def test_lock_paths_cannot_escape_private_directory():
     connector = MetalSharedMemoryConnector({})
     assert Path(connector._lock_path("../../outside")).parent == connector.lock_dir

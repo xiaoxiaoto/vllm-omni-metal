@@ -125,6 +125,7 @@ class MetalSharedMemoryConnector(SharedMemoryConnector):
         return result
 
     def cleanup(self, request_id):
+        unlinked = False
         with self._pending_keys_lock:
             self._pending_keys.pop(request_id, None)
         try:
@@ -134,10 +135,12 @@ class MetalSharedMemoryConnector(SharedMemoryConnector):
         else:
             segment.close()
             segment.unlink()
+            unlinked = True
         try:
             os.unlink(self._lock_path(request_id))
         except FileNotFoundError:
             pass
+        return unlinked
 
     def reap_consumed(self):
         with self._pending_keys_lock:
