@@ -114,3 +114,36 @@ def _patch_memory_profiler(platform_cls) -> None:
 
     get_current_memory_usage.__func__._omni_metal_patch = True
     platform_cls.get_current_memory_usage = get_current_memory_usage
+
+
+def patch_diffusion_output_sync() -> None:
+    """Keep DiffusionOutput handoff synchronized on MPS without aten::record_stream."""
+    try:
+        from vllm_omni.diffusion.data import DiffusionOutput
+    except ImportError:
+        return
+    original = getattr(DiffusionOutput, "_wait_device_ready", None)
+    if original is None or getattr(original, "_omni_metal_patch", False):
+        return
+
+    @wraps(original)
+    def _wait_device_ready(self) -> None:
+        ready_tensors = getattr(self, "_ready_tensors", ())
+        if ready_tensors and any(t.device.type == "mps" for t in ready_tensors):
+            if self._ready_event is not None:
+                self._ready_event.wait()
+            else:
+                # _record_device_ready synchronizes eventless backends; PyTorch MPS
+                # does not implement aten::record_stream.
+                from vllm_omni.platforms import current_omni_platform
+
+                current_omni_platform.synchronize()
+            non_mps = tuple(t for t in ready_tensors if t.device.type != "mps")
+            self._ready_tensors = non_mps
+            self._ready_event = None
+            if not non_mps:
+                return
+        return original(self)
+
+    _wait_device_ready._omni_metal_patch = True
+    DiffusionOutput._wait_device_ready = _wait_device_ready

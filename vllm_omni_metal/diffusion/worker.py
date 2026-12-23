@@ -12,6 +12,9 @@ from vllm_omni_metal.quantization.runtime import configure_model_quantization
 
 class MetalDiffusionWorker(DiffusionWorker):
     def init_device(self) -> None:
+        from vllm_omni_metal.execution.compat import patch_diffusion_output_sync
+
+        patch_diffusion_output_sync()
         validate_config(self.od_config)
         if self.rank != 0 or self.local_rank != 0:
             raise ValueError("Metal diffusion only supports rank 0.")

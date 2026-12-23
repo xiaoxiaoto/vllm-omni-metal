@@ -143,6 +143,9 @@ class MetalOmniPlatform(OmniPlatform):
 
     @classmethod
     def get_diffusion_worker_cls(cls) -> str:
+        from vllm_omni_metal.execution.compat import patch_diffusion_output_sync
+
+        patch_diffusion_output_sync()
         return "vllm_omni_metal.diffusion.worker.MetalDiffusionWorker"
 
     @classmethod
