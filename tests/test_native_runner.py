@@ -173,6 +173,22 @@ class SparseModel(PlainLanguageModel):
         return SamplerOutput(sampled_token_ids=logits.argmax(-1)[:, None], logprobs_tensors=None)
 
 
+def test_model_sampler_receives_stock_text_callback(runner):
+    class CallbackModel(PlainLanguageModel):
+        prefer_model_sampler = True
+
+        def sample(self, logits, sampling_metadata, *, sample_text):
+            from vllm.v1.outputs import SamplerOutput
+
+            sampled = sample_text(logits)
+            return SamplerOutput(sampled_token_ids=sampled[:, None], logprobs_tensors=None)
+
+    runner.model = CallbackModel()
+    result = runner.execute_model(make_output([request("a", [1])], {"a": 1}))
+    assert result.req_ids == ["a"]
+    assert result.sampled_token_ids[0][0][0] == 2
+
+
 def test_terminal_audio_from_model_sampler_is_routed_by_request_id(runner):
     runner.model = SparseModel()
     result = runner.execute_model(

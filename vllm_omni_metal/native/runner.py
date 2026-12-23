@@ -416,9 +416,20 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
                         logits[i, stops] = float("-inf")
                 self.input_batch.sampling_metadata = metadata
                 if getattr(self.model, "prefer_model_sampler", False):
+                    model_sample = self.model.sample
+                    if "sample_text" in inspect.signature(model_sample).parameters:
+                        sample_method = model_sample
+
+                        def sample_with_text(logits, sampling_metadata, **kwargs):
+                            kwargs["sample_text"] = lambda text_logits: self.sampler(
+                                text_logits, sampling_metadata
+                            ).sampled_token_ids
+                            return sample_method(logits, sampling_metadata, **kwargs)
+
+                        model_sample = sample_with_text
                     sample = call_model_sampler(
                         self.model,
-                        self.model.sample,
+                        model_sample,
                         logits,
                         metadata,
                         input_batch=self.input_batch,
