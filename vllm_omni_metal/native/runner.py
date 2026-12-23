@@ -9,19 +9,18 @@ import torch
 from vllm.config import set_current_vllm_config
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.model_loader import get_model
-from vllm.v1.sample.logits_processor import LogitsProcessors
-from vllm.v1.sample.metadata import SamplingMetadata
-from vllm.v1.sample.sampler import Sampler
+from vllm_metal.v1.logits_processors import LogitsProcessors
+from vllm_metal.v1.sampling import Sampler, SamplingMetadata
 from vllm_omni.data_entry_keys import flatten_payload
 from vllm_omni.engine.serialization import deserialize_additional_information
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.utils.mm_outputs import build_mm_cpu, partition_payload_list, snapshot_mm_payload
-from vllm_omni.worker.gpu_ar_model_runner import _ensure_tensor_values
 from vllm_omni.worker.omni_connector_model_runner_mixin import OmniConnectorModelRunnerMixin
 from vllm_omni.worker.output.payload_build import build_omni_mm_payload
 from vllm_omni.worker.sampling_utils import call_model_sampler
 from vllm_omni.worker.sparse_audio import resolve_sparse_mm_req_ids
+from vllm_omni.worker_v2.omni_ar_model_runner import _ensure_tensor_values
 
 from vllm_omni_metal.native.attention import MetalAttentionMetadata
 from vllm_omni_metal.native.compat import adapt_mps_capture_queries
@@ -86,7 +85,6 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
                 self._validate_payload(payload)
         result = OmniModelRunnerOutput(
             req_ids=ids,
-            req_id_to_index={rid: i for i, rid in enumerate(ids)},
             sampled_token_ids=sampled,
             logprobs=None,
             prompt_logprobs_dict={},

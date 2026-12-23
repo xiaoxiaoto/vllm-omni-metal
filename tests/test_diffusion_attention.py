@@ -164,5 +164,10 @@ def test_metal_backend_preserves_upstream_dispatch_and_registry():
     } == registry_paths
     # Metal's local subclass must not make unmodified upstream SDPA dispatch as CUDA.
     upstream = SDPAImpl(num_heads=2, num_kv_heads=2, head_size=8, softmax_scale=0.37)
-    with pytest.raises(NotImplementedError, match="No forward implementation for platform"):
-        upstream.forward(query, key, value)
+
+    def _forbid_cuda(*args, **kwargs):
+        raise AssertionError("upstream SDPA dispatched as CUDA on Metal")
+
+    upstream.forward_cuda = _forbid_cuda
+    upstream_out = upstream.forward(query, key, value)
+    assert torch.isfinite(upstream_out).all().item()

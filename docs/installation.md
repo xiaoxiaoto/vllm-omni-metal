@@ -1,14 +1,14 @@
-# 安装与 vLLM / Metal / Omni 0.32 兼容栈
+# 安装与 vLLM / Metal / Omni 0.34.0 兼容栈
 
 使用独立 Python 3.12 环境和官方 macOS arm64 wheel，不修改系统 Python、原有 `.venv` 或 vllm-metal 的 Homebrew 私有环境。
 
 ## 固定依赖
 
 - 原生 Apple Silicon、macOS **15+**，不支持 Rosetta。
-- vLLM **0.32.0+cpu**（官方 macOS arm64 `cp38-abi3` wheel）和 vllm-metal **0.32.0**（官方 macOS 15+ arm64 wheel）；SHA256 固定在 Formula 和安装器。
-- Omni 官方 main commit **`d6db19b41f8c081506468859cd8f3910f77f1e5c`**，以 `VLLM_OMNI_VERSION_OVERRIDE=0.32.0.dev0+cpu` 构建；插件为 `0.32.0.dev0`。
-- vLLM / Metal 0.32 要求 Transformers `>=5.16.1,<5.20.0`；Omni 0.31 的 `<5.15` 冲突已通过升级 Omni 与插件版本合同解决。Omni 构建含本地版本标签 `+cpu`，插件依赖以 `>=0.32.0.dev0` 接受该构建标记。
-- vLLM 0.32.0 和 vllm-metal 0.32.0 按官方配套发布对齐；vllm-metal 发布说明要求该版本对应 vLLM 0.32.0。
+- vLLM **0.34.0+cpu**（官方 macOS arm64 `cp38-abi3` wheel）和 vllm-metal **0.34.0**（官方 macOS 15+ arm64 wheel）；SHA256 固定在 Formula 和安装器。
+- Omni 官方 release tag `v0.34.0`（commit **`06a28821a7f72bdb436c3df656b10f67fded0846`**），以 `VLLM_OMNI_VERSION_OVERRIDE=0.34.0+cpu` 构建；插件为 `0.34.0`。
+- vLLM / Metal / Omni 0.34.0 配套 `torch==2.14.0`、`transformers>=5.16.1,<5.23.0`、`huggingface-hub>=2.0.0` 及 `diffusers>=0.42,<0.43`。Omni 构建含本地版本标签 `+cpu`，插件依赖以 `>=0.34.0` 接受该构建标记。
+- vLLM 0.34.0、vllm-metal 0.34.0 和 vllm-omni 0.34.0 按官方配套发布对齐；原生 runner 采样使用 `vllm_metal.v1.sampling` / `vllm_metal.v1.logits_processors` 与 `vllm_omni.worker_v2.omni_ar_model_runner._ensure_tensor_values`，`OmniModelRunnerOutput` 不再传已移除的 `req_id_to_index`，KV 预算使用 `resolved_gpu_memory_utilization`。
 
 本版本合同来自官方 main 开发快照，不将开发版号伪装成稳定发布版。安装器和 Formula 均固定同一 Omni commit、版本覆盖和 wheel SHA256；`pip check` 与新隔离解释器验证必须通过后才可使用。
 

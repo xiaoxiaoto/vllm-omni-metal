@@ -96,7 +96,7 @@ class MetalNativeWorker(OmniWorkerMixin, WorkerBase):
             if requested > max(0, free - 3 * 1024**3):
                 raise MemoryError("requested KV budget would exhaust system memory headroom")
             return requested
-        budget = int(total * self.cache_config.gpu_memory_utilization)
+        budget = int(total * self.cache_config.resolved_gpu_memory_utilization)
         available = max(0, min(free - 3 * 1024**3, budget - torch.mps.current_allocated_memory()))
         if self.get_kv_cache_spec() and available == 0:
             raise MemoryError("insufficient native Metal KV memory after reserving system headroom")

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """POSIX shared memory with macOS-compatible, private lock files."""
 
+import errno
 import fcntl
 import hashlib
 import os
@@ -75,6 +76,10 @@ class MetalSharedMemoryConnector(SharedMemoryConnector):
                 return obj, length
         except (BlockingIOError, FileNotFoundError):
             return None
+        except OSError as error:
+            if error.errno == errno.EINVAL:
+                return None
+            raise
         finally:
             if segment is not None:
                 segment.close()
@@ -85,27 +90,17 @@ class MetalSharedMemoryConnector(SharedMemoryConnector):
                     pass
 
     def _get_by_key(self, get_key):
-        try:
-            segment = shared_memory.SharedMemory(name=self._physical_key(get_key))
-        except FileNotFoundError:
-            return None
-        except ValueError as error:
-            if "empty file" in str(error):
-                return None
-            raise
-        try:
-            if segment.size == 0:
-                return None
-            result = self._get_data_with_lock(
-                self._lock_path(get_key),
-                {"name": self._physical_key(get_key), "size": segment.size},
-            )
-            if result is not None:
-                with self._pending_keys_lock:
-                    self._pending_keys.pop(get_key, None)
-            return result
-        finally:
-            segment.close()
+        # Always acquire the per-key lock before opening POSIX SHM: on Darwin,
+        # polling SharedMemory() before put() finishes ftruncate() raises
+        # OSError(EINVAL) from mmap(size=0) instead of ValueError("empty file").
+        result = self._get_data_with_lock(
+            self._lock_path(get_key),
+            {"name": self._physical_key(get_key)},
+        )
+        if result is not None:
+            with self._pending_keys_lock:
+                self._pending_keys.pop(get_key, None)
+        return result
 
     def get(self, from_stage, to_stage, get_key, metadata=None):
         if isinstance(metadata, dict) and get_key in metadata:
@@ -151,6 +146,9 @@ class MetalSharedMemoryConnector(SharedMemoryConnector):
             except FileNotFoundError:
                 with self._pending_keys_lock:
                     self._pending_keys.pop(key, None)
+            except OSError as error:
+                if error.errno != errno.EINVAL:
+                    raise
             else:
                 segment.close()
 

@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 
-# Pair the vLLM/Metal 0.32 wheels with the Omni 0.32 development snapshot.
-vllm_url='https://github.com/vllm-project/vllm/releases/download/v0.32.0/vllm-0.32.0%2Bcpu-cp38-abi3-macosx_11_0_arm64.whl#sha256=c28cf0fede58f02c4886d2794217ec3c7e4bbd22dfeb16b4b32586a8f230bb75'
-metal_url='https://github.com/vllm-project/vllm-metal/releases/download/v0.32.0/vllm_metal-0.32.0-cp312-cp312-macosx_15_0_arm64.whl#sha256=458d34157eb02a6bfb0e293c70485df18f72b7eb1d1ce8f1eefea95ba47ab63c'
-omni_commit="${VLLM_OMNI_COMMIT:-d6db19b41f8c081506468859cd8f3910f77f1e5c}"
+# Pair the vLLM/Metal 0.34.0 wheels with the pinned Omni v0.34.0 release commit.
+vllm_url='https://github.com/vllm-project/vllm/releases/download/v0.34.0/vllm-0.34.0%2Bcpu-cp38-abi3-macosx_11_0_arm64.whl#sha256=cd0abe2a9d698bc0bef36ac9aa38da34307c53572ddee60ca35faef280af99d2'
+metal_url='https://github.com/vllm-project/vllm-metal/releases/download/v0.34.0/vllm_metal-0.34.0-cp312-cp312-macosx_15_0_arm64.whl#sha256=27141e0134e92358b494b3609df3a3f4be611852a9201b34ad7dbc0cbad8029f'
+omni_commit="${VLLM_OMNI_COMMIT:-06a28821a7f72bdb436c3df656b10f67fded0846}"
 [[ "$omni_commit" =~ ^[0-9a-f]{40}$ ]] || { echo 'VLLM_OMNI_COMMIT 必须是完整 Git commit' >&2; exit 1; }
 omni_source="vllm-omni @ git+https://github.com/vllm-project/vllm-omni.git@${omni_commit}"
 plugin_url='vllm-omni-metal @ git+https://github.com/xiaoxiaoto/vllm-omni-metal.git@main'
@@ -31,7 +31,7 @@ while [[ $# -gt 0 ]]; do
     --with-ane) with_ane=true; shift ;;
     -h|--help)
       printf '%s\n' '用法：install.sh [--venv PATH] [--with-mps-attention] [--with-aot-kernels] [--with-ane]' \
-        '安装 vLLM CPU / vllm-metal 0.32.0 官方 wheel、Omni CPU 包和本插件。' \
+        '安装 vLLM CPU / vllm-metal 0.34.0 官方 wheel、Omni CPU 包和本插件。' \
         '源码运行默认创建 .venv-vllm-omni-metal（editable）；curl 运行创建 ~/.venv-vllm-omni-metal。' \
         '不修改系统 Python、Homebrew libexec、已有 .venv 或运行中的服务。' \
         '默认不编译可选工具；所有显式构建均在选定私有 Python 安装完成后离线执行。' \
@@ -81,7 +81,7 @@ assert platform.machine() == 'arm64', 'Python 必须是原生 arm64'
 assert sys.prefix != sys.base_prefix, '拒绝安装到系统 Python'
 PY
 # Omni's actual selector is VLLM_OMNI_TARGET_DEVICE, not VLLM_TARGET_DEVICE.
-export VLLM_OMNI_TARGET_DEVICE=cpu VLLM_OMNI_VERSION_OVERRIDE=0.32.0.dev0+cpu
+export VLLM_OMNI_TARGET_DEVICE=cpu VLLM_OMNI_VERSION_OVERRIDE=0.34.0+cpu
 if [[ -n "$source_dir" ]]; then
   plugin_args=(-e "$source_dir")
 else
@@ -175,9 +175,9 @@ for resource in (
     '_native/ane/LICENSE',
 ):
     assert files('vllm_omni_metal').joinpath(resource).is_file(), resource
-assert version('vllm') == '0.32.0+cpu'
-assert version('vllm-metal') == '0.32.0'
-assert version('vllm-omni') == '0.32.0.dev0+cpu'
+assert version('vllm') == '0.34.0+cpu'
+assert version('vllm-metal') == '0.34.0'
+assert version('vllm-omni') == '0.34.0+cpu'
 assert version('vllm-omni-metal') == version('vllm-omni').split('+', 1)[0]
 assert is_available(), 'MPS 不可用'
 assert torch.Generator(device='mps') is not None

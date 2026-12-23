@@ -4,7 +4,7 @@ require "uri"
 class VllmOmniMetal < Formula
   desc "Native multi-stage vLLM-Omni inference on Apple Silicon"
   homepage "https://github.com/xiaoxiaoto/vllm-omni-metal"
-  # Core wheels and the pinned Omni development snapshot use the 0.32 compatibility group.
+  # Core wheels and the pinned Omni release use the 0.34.0 compatibility group.
   head "https://github.com/xiaoxiaoto/vllm-omni-metal.git", branch: "main"
 
   depends_on arch: :arm64
@@ -15,15 +15,15 @@ class VllmOmniMetal < Formula
   preserve_rpath
 
   resource "vllm" do
-    url "https://github.com/vllm-project/vllm/releases/download/v0.32.0/vllm-0.32.0%2Bcpu-cp38-abi3-macosx_11_0_arm64.whl",
+    url "https://github.com/vllm-project/vllm/releases/download/v0.34.0/vllm-0.34.0%2Bcpu-cp38-abi3-macosx_11_0_arm64.whl",
         using: :nounzip
-    sha256 "c28cf0fede58f02c4886d2794217ec3c7e4bbd22dfeb16b4b32586a8f230bb75"
+    sha256 "cd0abe2a9d698bc0bef36ac9aa38da34307c53572ddee60ca35faef280af99d2"
   end
 
   resource "vllm-metal" do
-    url "https://github.com/vllm-project/vllm-metal/releases/download/v0.32.0/vllm_metal-0.32.0-cp312-cp312-macosx_15_0_arm64.whl",
+    url "https://github.com/vllm-project/vllm-metal/releases/download/v0.34.0/vllm_metal-0.34.0-cp312-cp312-macosx_15_0_arm64.whl",
         using: :nounzip
-    sha256 "458d34157eb02a6bfb0e293c70485df18f72b7eb1d1ce8f1eefea95ba47ab63c"
+    sha256 "27141e0134e92358b494b3609df3a3f4be611852a9201b34ad7dbc0cbad8029f"
   end
 
   def install
@@ -34,9 +34,9 @@ class VllmOmniMetal < Formula
       cp resource(name).cached_download, wheel
       wheel
     end
-    with_env(VLLM_OMNI_TARGET_DEVICE: "cpu", VLLM_OMNI_VERSION_OVERRIDE: "0.32.0.dev0+cpu") do
+    with_env(VLLM_OMNI_TARGET_DEVICE: "cpu", VLLM_OMNI_VERSION_OVERRIDE: "0.34.0+cpu") do
       system libexec/"bin/pip", "install", "--no-cache-dir", *wheels,
-             "vllm-omni @ git+https://github.com/vllm-project/vllm-omni.git@d6db19b41f8c081506468859cd8f3910f77f1e5c",
+             "vllm-omni @ git+https://github.com/vllm-project/vllm-omni.git@06a28821a7f72bdb436c3df656b10f67fded0846",
              buildpath
     end
     system libexec/"bin/pip", "check"
@@ -177,9 +177,9 @@ class VllmOmniMetal < Formula
           '_native/ane/LICENSE',
       ):
           assert files('vllm_omni_metal').joinpath(resource).is_file(), resource
-      assert version('vllm') == '0.32.0+cpu'
-      assert version('vllm-metal') == '0.32.0'
-      assert version('vllm-omni') == '0.32.0.dev0+cpu'
+      assert version('vllm') == '0.34.0+cpu'
+      assert version('vllm-metal') == '0.34.0'
+      assert version('vllm-omni') == '0.34.0+cpu'
       assert version('vllm-omni-metal') == version('vllm-omni').split('+', 1)[0]
       assert is_available()
       assert torch.Generator(device='mps') is not None

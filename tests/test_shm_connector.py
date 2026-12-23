@@ -60,3 +60,22 @@ def test_lock_paths_cannot_escape_private_directory():
     assert connector._physical_key("a") != connector._physical_key("b")
     with pytest.raises(ValueError):
         connector._lock_path("")
+
+
+def test_get_by_key_handles_darwin_einval_during_shm_creation(monkeypatch):
+    import errno
+
+    connector = MetalSharedMemoryConnector({})
+    key = f"request-{uuid.uuid4().hex}_0_0"
+    lock_path = Path(connector._lock_path(key))
+    lock_path.touch(mode=0o600)
+
+    def raise_einval(*args, **kwargs):
+        raise OSError(errno.EINVAL, "Invalid argument")
+
+    monkeypatch.setattr(shared_memory, "SharedMemory", raise_einval)
+    try:
+        assert connector.get("0", "1", key) is None
+    finally:
+        lock_path.unlink(missing_ok=True)
+        connector.close()

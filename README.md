@@ -168,13 +168,14 @@ M4 Pro / BF16：缓存 RoPE（4 rows、hidden 4096、Q/KV heads32/8、head128）
 
 | 项目 | 安装版本 |
 | --- | --- |
-| vLLM | `0.32.0+cpu`，官方 macOS arm64 cp38-abi3 wheel |
-| vllm-metal | `0.32.0`，官方 macOS 15+ arm64 wheel |
-| vLLM-Omni | 官方 main `d6db19b41f8c081506468859cd8f3910f77f1e5c`，开发版 `0.32.0.dev0+cpu` |
-| vllm-omni-metal | `0.32.0.dev0`，与 Omni 开发版公开版本一致（不含 `+cpu` 构建标记） |
-| Transformers | 由 vLLM 0.32 解析至 `>=5.16.1,<5.20.0` |
+| vLLM | `0.34.0+cpu`，官方 macOS arm64 cp38-abi3 wheel |
+| vllm-metal | `0.34.0`，官方 macOS 15+ arm64 wheel |
+| vLLM-Omni | 官方 release tag `v0.34.0`（`06a28821a7f72bdb436c3df656b10f67fded0846`），`0.34.0+cpu` |
+| vllm-omni-metal | `0.34.0`，与 Omni 公开版本一致（不含 `+cpu` 构建标记） |
+| Transformers | 由 vLLM / Omni 0.34 解析至 `>=5.16.1,<5.23.0` |
+| Diffusers | `>=0.42,<0.43`（与 Omni 0.34.0 的 `diffusers==0.42.0` 及 `huggingface-hub>=2.0.0` 对齐） |
 
-Omni 开发版号允许本地 `+cpu` 构建标签；插件依赖保留 `>=0.32.0.dev0`，不限制本地构建标签。Omni `+cpu` 与 Metal 插件开发版号明确标记为开发快照，不冒充稳定发布版。
+Omni 构建号允许本地 `+cpu` 构建标签；插件依赖保留 `>=0.34.0`，不限制本地构建标签。
 
 ### 源码安装
 
@@ -201,7 +202,7 @@ vllm-omni --help
 
 ### Homebrew 与 curl
 
-本地 `Formula/vllm-omni-metal.rb` 与源码/curl 安装器已固定 vLLM / Metal 0.32、Omni `0.32.0.dev0+cpu` 和插件 `0.32.0.dev0`。本次未完成全依赖重新安装或远端发布；下列远端命令仅在配套资源发布后使用，不能把本地 wheel 烟测当作新安装入口端到端通过。
+本地 `Formula/vllm-omni-metal.rb` 与源码/curl 安装器已固定 vLLM / Metal 0.34.0、Omni `0.34.0+cpu` 和插件 `0.34.0`。未推送远端发布前，下列远端命令不会包含本地改动，不能把本地临时环境验证当作远端入口端到端通过。
 
 ```bash
 brew tap xiaoxiaoto/vllm-omni-metal https://github.com/xiaoxiaoto/vllm-omni-metal
