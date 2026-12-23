@@ -142,6 +142,7 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
             self.model_intermediate_buffer[data.req_id] = info
             state.additional_information_cpu = info
         cached = scheduler_output.scheduled_cached_reqs
+        resumed_req_ids = getattr(cached, "resumed_req_ids", ())
         for i, rid in enumerate(cached.req_ids):
             state = self.requests[rid]
             state.num_computed_tokens = cached.num_computed_tokens[i]
@@ -154,7 +155,7 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
                 state.additional_information_cpu = self.model_intermediate_buffer[rid]
             new_blocks = cached.new_block_ids[i]
             if new_blocks is not None:
-                if rid in cached.resumed_req_ids:
+                if rid in resumed_req_ids:
                     state.block_ids = new_blocks
                 else:
                     state.block_ids = tuple(

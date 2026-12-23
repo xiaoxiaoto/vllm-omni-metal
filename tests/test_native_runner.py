@@ -37,7 +37,6 @@ def make_output(new=(), counts=None, cached=(), computed=(), finished=()):
             req_ids=list(cached),
             num_computed_tokens=list(computed),
             new_block_ids=[None] * len(cached),
-            resumed_req_ids=set(),
         ),
         finished_req_ids=set(finished),
     )
