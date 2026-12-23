@@ -790,7 +790,7 @@ M4 Pro、BF16 AR/NAR、FP32 VAE；同一 worker、seed42、512帧预算、相同
 独立部署目录复现入口（`PYTHONPATH` 指向此 checkout；只使用本地权重，不调用服务启停脚本）：
 
 ```bash
-VLLM_PLUGINS=metal,vllm_omni_register_models <yue2-private-overlay-python> prepare_ane.py \
+VLLM_PLUGINS=metal,omni_metal,vllm_omni_register_models <yue2-private-overlay-python> prepare_ane.py \
   --gpu-only --attention-ab --frames 512 --deploy-config /path/to/resource-profile.yaml
 ```
 

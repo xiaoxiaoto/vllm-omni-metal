@@ -32,9 +32,14 @@ def test_package_import_is_lazy():
 
 
 def test_entry_points():
+    platform_plugins = entry_points(group="vllm_omni.platform_plugins")
     assert any(
-        p.load() is vllm_omni_metal.register_platform
-        for p in entry_points(group="vllm_omni.platform_plugins")
+        p.name == "omni_metal" and p.load() is vllm_omni_metal.register_platform
+        for p in platform_plugins
+    )
+    assert not any(
+        p.name == "metal" and p.value == "vllm_omni_metal:register_platform"
+        for p in platform_plugins
     )
     assert not any(
         p.value.startswith("vllm_omni_metal") for p in entry_points(group="vllm.general_plugins")

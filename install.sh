@@ -181,7 +181,7 @@ assert version('vllm-omni') == '0.34.0+cpu'
 assert version('vllm-omni-metal') == version('vllm-omni').split('+', 1)[0]
 assert is_available(), 'MPS 不可用'
 assert torch.Generator(device='mps') is not None
-assert any(e.name == 'metal' and e.value == 'vllm_omni_metal:register_platform'
+      assert any(e.name == 'omni_metal' and e.value == 'vllm_omni_metal:register_platform'
            for e in entry_points(group='vllm_omni.platform_plugins'))
 PY
 if [[ "$with_mps_attention" == true ]]; then

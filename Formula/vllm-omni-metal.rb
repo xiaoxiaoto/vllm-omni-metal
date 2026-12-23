@@ -183,7 +183,7 @@ class VllmOmniMetal < Formula
       assert version('vllm-omni-metal') == version('vllm-omni').split('+', 1)[0]
       assert is_available()
       assert torch.Generator(device='mps') is not None
-      assert any(e.name == 'metal' and e.value == 'vllm_omni_metal:register_platform'
+      assert any(e.name == 'omni_metal' and e.value == 'vllm_omni_metal:register_platform'
                  for e in entry_points(group='vllm_omni.platform_plugins'))
     PYTHON
     system libexec/"bin/python", "-I", "-m", "vllm_omni_metal.ops.mps_attention", "--help"

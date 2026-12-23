@@ -22,7 +22,7 @@ dependencies = [
 dev = ["pytest>=8", "ruff>=0.9"]
 
 [project.entry-points."vllm_omni.platform_plugins"]
-metal = "vllm_omni_metal:register_platform"
+omni_metal = "vllm_omni_metal:register_platform"
 
 [project.entry-points."vllm_metal.model_optimizers"]
 dynamic_quantization = "vllm_omni_metal.quantization.mlx:configure_vllm_model"

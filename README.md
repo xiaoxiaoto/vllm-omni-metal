@@ -216,7 +216,7 @@ source ~/.venv-vllm-omni-metal/bin/activate
 
 Formula 暂仅支持 HEAD：旧 `0.1.0` 稳定源码快照要求 0.30，不能与新栈混装。curl 模式安装本插件 main，源码模式 editable 安装当前目录；native wheels 和 Omni commit 始终固定。已有 Homebrew 安装在停止所有共享服务后用 `brew reinstall --HEAD --build-from-source` 切换新配方；仅看插件 commit 是否变化不足以确认依赖已经升级。
 
-平台通过 `vllm_omni.platform_plugins` 自动发现。若设置 `VLLM_PLUGINS`，保留 `metal` 和上游所需插件（如 `vllm_omni_register_models`）。不需要本项目的 general-plugin 注册函数。
+平台通过 `vllm_omni.platform_plugins` 自动发现，注册名为 `omni_metal`，以避免与 `vllm-metal` 的 `metal` 注册器冲突。若设置 `VLLM_PLUGINS`，同时保留 `metal`、`omni_metal` 和上游所需插件（如 `vllm_omni_register_models`）。不需要本项目的 general-plugin 注册函数。
 
 Omni 构建使用 **`VLLM_OMNI_TARGET_DEVICE=cpu`**，不是 `VLLM_TARGET_DEVICE`。默认进程启动方式为 `spawn`；不要 fork 已初始化的 Metal/Objective-C。服务运行安装环境的 `vllm-omni`，不是基础 `vllm`。原有 `.venv` 不动；以下命令使用本次完整安装的 `.venv-vllm-omni-metal`，其他环境替换路径。
 
