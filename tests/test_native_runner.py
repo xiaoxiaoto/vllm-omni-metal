@@ -185,6 +185,44 @@ def test_model_sampler_receives_stock_text_callback(runner):
     assert result.sampled_token_ids[0][0][0] == 2
 
 
+def test_post_sample_multimodal_outputs_replaces_forward_payload(runner):
+    class ModelWithSampledPayload(PlainLanguageModel):
+        prefer_model_sampler = True
+
+        def make_omni_output(self, output, **kwargs):
+            from vllm_omni.model_executor.models.output_templates import OmniOutput
+
+            return OmniOutput(
+                text_hidden_states=output,
+                multimodal_outputs={
+                    "model_outputs": [torch.tensor([-1.0])],
+                    "meta": {"req_id": ["a"], "sparse_audio": ["1"]},
+                },
+            )
+
+        def sample(self, logits, sampling_metadata):
+            from vllm.v1.outputs import SamplerOutput
+
+            return SamplerOutput(
+                sampled_token_ids=logits.argmax(-1)[:, None], logprobs_tensors=None
+            )
+
+        def post_sample_multimodal_outputs(
+            self, *, req_ids, invalid_req_indices, multimodal_outputs
+        ):
+            assert req_ids == ["a"]
+            assert invalid_req_indices == []
+            assert multimodal_outputs["model_outputs"][0].item() == -1.0
+            return {
+                "model_outputs": [torch.tensor([42.0])],
+                "meta": {"req_id": ["a"], "sparse_audio": ["1"]},
+            }
+
+    runner.model = ModelWithSampledPayload()
+    result = runner.execute_model(make_output([request("a", [1])], {"a": 1}))
+    assert result.inter_stage_outputs[0]["model_outputs"].item() == 42.0
+
+
 def test_terminal_audio_from_model_sampler_is_routed_by_request_id(runner):
     runner.model = SparseModel()
     result = runner.execute_model(

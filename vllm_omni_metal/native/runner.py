@@ -245,7 +245,7 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
         elif isinstance(value, dict):
             for item in value.values():
                 MetalNativeModelRunner._validate_payload(item)
-        elif isinstance(value, (list, tuple)):
+        elif isinstance(value, list | tuple):
             for item in value:
                 MetalNativeModelRunner._validate_payload(item)
 
@@ -448,6 +448,15 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
                 sampled = sample.sampled_token_ids.cpu().tolist()
                 for rid, row in zip(ids, sampled, strict=True):
                     self.requests[rid].output_token_ids.extend(row)
+                post_sample = getattr(self.model, "post_sample_multimodal_outputs", None)
+                if callable(post_sample) and isinstance(output, OmniOutput):
+                    multimodal_outputs = post_sample(
+                        req_ids=ids,
+                        invalid_req_indices=[],
+                        multimodal_outputs=output.multimodal_outputs,
+                    )
+                    if multimodal_outputs is not None:
+                        output = output._replace(multimodal_outputs=multimodal_outputs)
             postprocess = getattr(self.model, "postprocess", None)
             if callable(postprocess):
                 for i, rid in enumerate(ids):
