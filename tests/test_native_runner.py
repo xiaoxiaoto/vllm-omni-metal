@@ -178,10 +178,7 @@ def test_model_sampler_receives_stock_text_callback(runner):
         prefer_model_sampler = True
 
         def sample(self, logits, sampling_metadata, *, sample_text):
-            from vllm.v1.outputs import SamplerOutput
-
-            sampled = sample_text(logits)
-            return SamplerOutput(sampled_token_ids=sampled[:, None], logprobs_tensors=None)
+            return sample_text(logits)[:, None]
 
     runner.model = CallbackModel()
     result = runner.execute_model(make_output([request("a", [1])], {"a": 1}))

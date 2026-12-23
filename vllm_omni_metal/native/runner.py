@@ -435,6 +435,13 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
                         input_batch=self.input_batch,
                         requests=self.requests,
                     )
+                    if isinstance(sample, torch.Tensor):
+                        from vllm.v1.outputs import SamplerOutput
+
+                        sample = SamplerOutput(
+                            sampled_token_ids=sample,
+                            logprobs_tensors=None,
+                        )
                 else:
                     sample = self.sampler(logits, metadata)
                 sampled = sample.sampled_token_ids.cpu().tolist()
