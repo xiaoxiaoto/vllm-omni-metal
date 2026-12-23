@@ -29,7 +29,17 @@ class PlainLanguageModel(nn.Module):
         return hidden * 10
 
 
-def make_output(new=(), counts=None, cached=(), computed=(), finished=()):
+def make_output(
+    new=(),
+    counts=None,
+    cached=(),
+    computed=(),
+    finished=(),
+    *,
+    pending_input_registrations=(),
+    data_plane_terminal_req_ids=(),
+    discarded_req_ids=(),
+):
     return SimpleNamespace(
         scheduled_new_reqs=list(new),
         num_scheduled_tokens=counts or {},
@@ -39,6 +49,9 @@ def make_output(new=(), counts=None, cached=(), computed=(), finished=()):
             new_block_ids=[None] * len(cached),
         ),
         finished_req_ids=set(finished),
+        pending_input_registrations=list(pending_input_registrations),
+        data_plane_terminal_req_ids=set(data_plane_terminal_req_ids),
+        discarded_req_ids=set(discarded_req_ids),
     )
 
 
@@ -177,17 +190,30 @@ def test_model_sampler_receives_stock_text_callback(runner):
         prefer_model_sampler = True
 
         def sample(self, logits, sampling_metadata, *, sample_text):
-            return sample_text(logits)[:, None]
+            return sample_text(logits)
 
     runner.model = CallbackModel()
     result = runner.execute_model(make_output([request("a", [1])], {"a": 1}))
     assert result.req_ids == ["a"]
-    assert result.sampled_token_ids[0][0][0] == 2
+    assert result.sampled_token_ids == [[2]]
 
 
 def test_post_sample_multimodal_outputs_replaces_forward_payload(runner):
     class ModelWithSampledPayload(PlainLanguageModel):
         prefer_model_sampler = True
+        has_postprocess = False
+        supports_omni_decode_step_metadata = True
+
+        def __init__(self):
+            super().__init__()
+            self.decode_metadata_finished = 0
+            self.postprocess_called = False
+
+        def update_decode_step_metadata(self, **kwargs):
+            self.decode_metadata_kwargs = kwargs
+
+        def finish_decode_step_forward(self):
+            self.decode_metadata_finished += 1
 
         def make_omni_output(self, output, **kwargs):
             from vllm_omni.model_executor.models.output_templates import OmniOutput
@@ -214,17 +240,194 @@ def test_post_sample_multimodal_outputs_replaces_forward_payload(runner):
             assert invalid_req_indices == []
             assert multimodal_outputs["model_outputs"][0].item() == -1.0
             return {
-                "_higgs_audio_snapshot": torch.tensor([[42, 43]], dtype=torch.int32),
-                "_higgs_invalid_rows": (),
+                "_snapshot": torch.tensor([[42, 43]], dtype=torch.int32),
+                "_invalid_rows": (),
             }
 
         def finalize_multimodal_outputs_from_cpu_snapshot(self, payload):
-            assert payload["_higgs_audio_snapshot"].tolist() == [[42, 43]]
-            return {"codes": {"audio": [payload["_higgs_audio_snapshot"]]}}
+            snapshot = payload["_snapshot"]
+            assert snapshot.device.type == "cpu"
+            assert snapshot.tolist() == [[42, 43]]
+            return {"codes": {"audio": [snapshot]}}
+
+        def postprocess(self, hidden, **info):
+            self.postprocess_called = True
+            return {"stale": True}
 
     runner.model = ModelWithSampledPayload()
     result = runner.execute_model(make_output([request("a", [1])], {"a": 1}))
     assert result.inter_stage_outputs[0]["codes.audio"].tolist() == [[42, 43]]
+    assert runner.model.decode_metadata_finished == 1
+    assert not runner.model.postprocess_called
+
+
+def _streaming_chunk_processor(transfer_manager, multimodal_output, request, is_finished=False):
+    codes = None
+    if isinstance(multimodal_output, dict):
+        nested = multimodal_output.get("codes")
+        if isinstance(nested, dict):
+            codes = nested.get("audio")
+    if isinstance(codes, torch.Tensor) and codes.numel() > 0:
+        return {
+            "codes": {"audio": codes.reshape(-1).to(torch.long)},
+            "meta": {
+                "left_context_size": 0 if not is_finished else 1,
+                "finished": torch.tensor(bool(is_finished), dtype=torch.bool),
+            },
+        }
+    if is_finished:
+        return {
+            "codes": {"audio": torch.empty(0, dtype=torch.long)},
+            "meta": {"finished": torch.tensor(True, dtype=torch.bool)},
+        }
+    return None
+
+
+def test_native_data_plane_async_chunk_roundtrip_and_cleanup():
+    import queue
+    import time
+    import uuid
+
+    from vllm_omni.core.sched.output import OmniChunkRecvHandle
+    from vllm_omni.model_executor.models.output_templates import OmniOutput
+
+    from vllm_omni_metal.execution.shm_connector import register_metal_shm_connector
+
+    register_metal_shm_connector()
+
+    class ProducerModel(PlainLanguageModel):
+        prefer_model_sampler = True
+        has_postprocess = False
+        omni_pooler_payload_include_hidden = False
+
+        def __init__(self):
+            super().__init__()
+            self.step = 0
+
+        def make_omni_output(self, output, **kwargs):
+            return OmniOutput(text_hidden_states=output, multimodal_outputs=None)
+
+        def sample(self, logits, sampling_metadata):
+            self.step += 1
+            return torch.tensor([[10 + self.step]], dtype=torch.int32)
+
+        def post_sample_multimodal_outputs(
+            self, *, req_ids, invalid_req_indices, multimodal_outputs
+        ):
+            row = torch.tensor([[self.step, self.step + 10]], dtype=torch.int32)
+            return {"codes": {"audio": [row for _ in req_ids]}}
+
+    class ConsumerModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.received = []
+
+        def forward(self, input_ids, positions, runtime_additional_information=None, **kwargs):
+            info = runtime_additional_information[0]
+            codes = info["codes"]["audio"].to(torch.float32)
+            left_ctx = int(info.get("meta", {}).get("left_context_size", 0))
+            self.received.append((codes.tolist(), left_ctx, input_ids.tolist()))
+            return OmniOutput(
+                text_hidden_states=None,
+                multimodal_outputs={
+                    "model_outputs": [codes + float(left_ctx)],
+                    "sr": [torch.tensor(24000, dtype=torch.int32)],
+                },
+            )
+
+    def stage_config(stage_id, worker_type, *, processor=None):
+        config = VllmConfig()
+        config.model_config = SimpleNamespace(
+            stage_id=stage_id,
+            worker_type=worker_type,
+            async_chunk=True,
+            use_v2_model_runner=True,
+            supports_native_mrv2_data_plane=True,
+            stage_connector_config={"name": "SharedMemoryConnector", "extra": {}},
+            custom_process_next_stage_input_func=processor,
+            requires_full_payload_input=stage_id > 0,
+        )
+        return config
+
+    producer = MetalNativeModelRunner(
+        stage_config(0, "ar", processor=f"{__name__}._streaming_chunk_processor"),
+        torch.device("cpu"),
+    )
+    consumer = MetalNativeModelRunner(stage_config(1, "generation"), torch.device("cpu"))
+    producer.model = ProducerModel()
+    consumer.model = ConsumerModel()
+    inbox = queue.Queue()
+    consumer.set_omni_connector_output_sink(inbox.put)
+
+    req_id = f"req-{uuid.uuid4().hex}"
+    ext_id = f"ext-{uuid.uuid4().hex}"
+    try:
+        assert producer._omni_data_plane is not None
+        assert consumer._omni_data_plane is not None
+
+        # Stage 1 registers its receiver before any chunk exists.
+        handle = OmniChunkRecvHandle(
+            request_id=req_id, external_req_id=ext_id, payload_sender_info=None
+        )
+        idle_output = consumer.execute_model(make_output(pending_input_registrations=[handle]))
+        assert idle_output.req_ids == []
+
+        # Stage 0 emits two streaming chunks and then a terminal marker.
+        req0 = request(req_id, [1, 2])
+        req0.external_req_id = ext_id
+        out0 = producer.execute_model(make_output([req0], {req_id: 2}))
+        assert out0.inter_stage_outputs is None
+        assert out0.sampled_token_ids == [[11]]
+        assert out0.sampled_token_ids_materialized is True
+
+        # Wait for chunk 0 readiness notification via the bound sink.
+        signal0 = inbox.get(timeout=5)
+        assert req_id in signal0.chunk_ready_req_ids
+        prompt0 = list(signal0.request_metadata[req_id].prompt_token_ids)
+        assert prompt0 == [1, 11]
+
+        # Stage 1 consumes chunk 0 (popping the staged payload unblocks chunk 1).
+        stage1_req0 = request(req_id, prompt0)
+        stage1_req0.external_req_id = ext_id
+        res0 = consumer.execute_model(make_output([stage1_req0], {req_id: len(prompt0)}))
+        assert res0.sampled_token_ids == [[]]
+        assert res0.sampled_token_ids_materialized is True
+        assert res0.multimodal_outputs[0]["model_outputs"].tolist() == [1.0, 11.0]
+        assert res0.multimodal_outputs[0]["sr"].item() == 24000
+
+        # Stage 0 produces chunk 1 and finishes naturally.
+        out1 = producer.execute_model(
+            make_output(counts={req_id: 1}, cached=[req_id], computed=[2])
+        )
+        assert out1.sampled_token_ids == [[12]]
+        producer.execute_model(make_output(finished=[req_id], data_plane_terminal_req_ids=[req_id]))
+
+        # Wait for chunk 1 and verify Stage 1 executes it cleanly on re-admission.
+        signal1 = inbox.get(timeout=5)
+        assert req_id in signal1.chunk_ready_req_ids
+        prompt1 = list(signal1.request_metadata[req_id].prompt_token_ids)
+        assert prompt1 == [2, 12]
+        stage1_req1 = request(req_id, prompt1)
+        stage1_req1.external_req_id = ext_id
+        res1 = consumer.execute_model(make_output([stage1_req1], {req_id: len(prompt1)}))
+        assert res1.multimodal_outputs[0]["model_outputs"].tolist() == [2.0, 12.0]
+
+        # Terminal empty chunk notification arrives on Stage 1.
+        deadline = time.monotonic() + 5
+        saw_finished = req_id in signal1.chunk_finished_req_ids
+        while not saw_finished and time.monotonic() < deadline:
+            sig = inbox.get(timeout=max(0.1, deadline - time.monotonic()))
+            saw_finished = req_id in sig.chunk_finished_req_ids
+        assert saw_finished
+        consumer.execute_model(make_output(finished=[req_id], data_plane_terminal_req_ids=[req_id]))
+        assert producer.release_omni_shm_resources([req_id]) == 0
+        assert consumer.model.received == [([1.0, 11.0], 0, [1, 11]), ([2.0, 12.0], 0, [2, 12])]
+    finally:
+        consumer.shutdown_omni_connectors()
+        producer.shutdown_omni_connectors()
+        # Shutdown must remain idempotent.
+        consumer.shutdown_omni_connectors()
+        producer.shutdown_omni_connectors()
 
 
 def test_terminal_audio_from_model_sampler_is_routed_by_request_id(runner):

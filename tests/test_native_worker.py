@@ -113,3 +113,21 @@ def test_kv_memory_reserves_host_headroom_and_respects_explicit_budget(config, m
     config.cache_config.kv_cache_memory_bytes = 9 * gib
     with pytest.raises(MemoryError, match="headroom"):
         worker.determine_available_memory()
+
+
+def test_stage_post_warmup_memory_stats_optional_contract():
+    worker = object.__new__(MetalNativeWorker)
+    worker.rank = 0
+    worker.model_runner = SimpleNamespace(model=SimpleNamespace())
+    assert worker.get_stage_post_warmup_memory_stats() is None
+
+    stats = SimpleNamespace(allocated_bytes=1234, reserved_bytes=5678)
+    worker.model_runner = SimpleNamespace(
+        model=SimpleNamespace(get_stage_post_warmup_memory_stats=lambda: stats)
+    )
+    assert worker.get_stage_post_warmup_memory_stats() == {
+        "allocated_bytes": 1234,
+        "reserved_bytes": 5678,
+    }
+    worker.rank = 1
+    assert worker.get_stage_post_warmup_memory_stats() is None

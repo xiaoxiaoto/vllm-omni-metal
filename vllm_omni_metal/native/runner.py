@@ -11,6 +11,7 @@ from vllm.forward_context import set_forward_context
 from vllm.model_executor.model_loader import get_model
 from vllm_metal.v1.logits_processors import LogitsProcessors
 from vllm_metal.v1.sampling import Sampler, SamplingMetadata
+from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_mrv2_data_plane
 from vllm_omni.data_entry_keys import flatten_payload
 from vllm_omni.engine.serialization import deserialize_additional_information
 from vllm_omni.model_executor.models.output_templates import OmniOutput
@@ -21,6 +22,8 @@ from vllm_omni.worker.output.payload_build import build_omni_mm_payload
 from vllm_omni.worker.sampling_utils import call_model_sampler
 from vllm_omni.worker.sparse_audio import resolve_sparse_mm_req_ids
 from vllm_omni.worker_v2.omni_ar_model_runner import _ensure_tensor_values
+from vllm_omni.worker_v2.omni_data_plane import OmniRunnerDataPlane
+from vllm_omni.worker_v2.warmup import is_warmup_request
 
 from vllm_omni_metal.native.attention import MetalAttentionMetadata
 from vllm_omni_metal.native.compat import adapt_mps_capture_queries
@@ -58,9 +61,86 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
         self.requests = {}
         self.model_intermediate_buffer = {}
         self.input_batch = SimpleNamespace(req_ids=[], req_id_to_index={})
-        self.init_omni_connectors(self.model_config)
+        self._async_chunk = bool(getattr(self.model_config, "async_chunk", False))
+        self._omni_data_plane = (
+            OmniRunnerDataPlane(self.vllm_config, self.model_config)
+            if uses_native_mrv2_data_plane(
+                self.model_config,
+                use_v2_model_runner=bool(getattr(self.model_config, "use_v2_model_runner", False)),
+            )
+            else None
+        )
+        if self._omni_data_plane is None:
+            self.init_omni_connectors(self.model_config)
         self.sampler = Sampler()
         self.is_generation = getattr(self.model_config, "worker_type", None) == "generation"
+
+    def set_omni_connector_output_sink(self, sink):
+        if self._omni_data_plane is not None:
+            self._omni_data_plane.set_omni_connector_output_sink(sink)
+            return
+        super().set_omni_connector_output_sink(sink)
+
+    def release_omni_shm_resources(self, request_ids):
+        if self._omni_data_plane is None:
+            return 0
+        return self._omni_data_plane.release_shm_resources(request_ids)
+
+    def shutdown_omni_connectors(self):
+        plane = getattr(self, "_omni_data_plane", None)
+        if plane is not None:
+            self._omni_data_plane = None
+            plane.close()
+            return
+        if getattr(self, "_omni_connector_initialized", False) or hasattr(self, "_stop_event"):
+            super().shutdown_omni_connectors()
+
+    def _prepare_native_data_plane(self, scheduler_output):
+        plane = self._omni_data_plane
+        if plane is None:
+            return
+        for request_data in scheduler_output.scheduled_new_reqs:
+            if is_warmup_request(request_data.req_id):
+                continue
+            plane.register_request(request_data)
+        plane.register_receivers(list(getattr(scheduler_output, "pending_input_registrations", [])))
+        if not self._async_chunk:
+            plane.recv_full_payload_inputs(scheduler_output)
+        discarded_req_ids = set(getattr(scheduler_output, "discarded_req_ids", set()) or ())
+        natural_terminal_req_ids = set(
+            getattr(scheduler_output, "data_plane_terminal_req_ids", set())
+        ).difference(discarded_req_ids)
+        aborted_req_ids = set(scheduler_output.finished_req_ids).difference(
+            natural_terminal_req_ids
+        )
+        if natural_terminal_req_ids:
+            plane.request_terminal(natural_terminal_req_ids)
+        if aborted_req_ids:
+            plane.abort_requests(aborted_req_ids)
+
+    def _merge_intermediate_buffer(self, rid, updates):
+        target = self.model_intermediate_buffer.setdefault(rid, {})
+        for key, value in updates.items():
+            if isinstance(value, dict):
+                sub = target.get(key)
+                if not isinstance(sub, dict):
+                    sub = {}
+                    target[key] = sub
+                sub.update(value)
+            else:
+                target[key] = value
+
+    def _sync_native_data_plane_payloads(self, scheduler_output):
+        plane = self._omni_data_plane
+        if plane is None:
+            return
+        for rid in scheduler_output.num_scheduled_tokens:
+            if rid not in self.requests:
+                continue
+            payload = plane.pop_local_stage_payload(rid)
+            if isinstance(payload, dict) and payload:
+                self._merge_intermediate_buffer(rid, payload)
+                self.requests[rid].additional_information_cpu = self.model_intermediate_buffer[rid]
 
     def load_model(self):
         with set_current_vllm_config(self.vllm_config):
@@ -71,7 +151,15 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
             adapt_mps_capture_queries(self.model)
         configure_model_quantization(self.model, self.vllm_config, runtime="torch")
 
-    def _output(self, ids, sampled, payloads):
+    def _output(
+        self,
+        ids,
+        sampled,
+        payloads,
+        *,
+        full_payload_token_ranges=None,
+        pending_generation_req_ids=None,
+    ):
         inter_stage, multimodal = (
             partition_payload_list(payloads) if self._async_chunk else (payloads, payloads)
         )
@@ -92,22 +180,39 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
             multimodal_outputs=multimodal,
             inter_stage_outputs=inter_stage,
             num_nans_in_logits={},
+            sampled_token_ids_materialized=True,
         )
-        result.omni_connector_output = self.get_omni_connector_output()
+        if full_payload_token_ranges is not None:
+            result.full_payload_token_ranges = full_payload_token_ranges
+        if pending_generation_req_ids is not None:
+            result.pending_generation_req_ids = pending_generation_req_ids
+        plane = self._omni_data_plane
+        if plane is not None:
+            if ids:
+                plane.reserve_outputs(result.req_ids)
+                plane.publish_output(result)
+            result.omni_connector_output = plane.get_omni_connector_output()
+        else:
+            result.omni_connector_output = self.get_omni_connector_output()
         return result
 
     def _update_states(self, scheduler_output):
+        plane = self._omni_data_plane
+        if plane is not None:
+            self._prepare_native_data_plane(scheduler_output)
         finished = scheduler_output.finished_req_ids
         for rid in finished:
             state = self.requests.get(rid)
             if state is not None:
                 state.finished = True
-        self.flush_full_payload_outputs(finished)
+        if plane is None:
+            self.flush_full_payload_outputs(finished)
         on_finished = getattr(self.model, "on_requests_finished", None)
         if finished and callable(on_finished):
             on_finished(finished)
         for rid in finished:
-            self.cleanup_finished_request(rid)
+            if plane is None:
+                self.cleanup_finished_request(rid)
             self.requests.pop(rid, None)
             self.model_intermediate_buffer.pop(rid, None)
         for data in scheduler_output.scheduled_new_reqs:
@@ -153,6 +258,9 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
             if info is not None:
                 self.model_intermediate_buffer[rid] = deserialize_additional_information(info)
                 state.additional_information_cpu = self.model_intermediate_buffer[rid]
+            elif self.is_generation and prompt is not None:
+                self.model_intermediate_buffer[rid] = {}
+                state.additional_information_cpu = self.model_intermediate_buffer[rid]
             new_blocks = cached.new_block_ids[i]
             if new_blocks is not None:
                 if rid in resumed_req_ids:
@@ -161,19 +269,22 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
                     state.block_ids = tuple(
                         a + b for a, b in zip(state.block_ids, new_blocks, strict=True)
                     )
-        if self._async_chunk:
-            for request in getattr(scheduler_output, "pending_input_registrations", []):
-                self.register_chunk_recv(request)
-            self.recv_chunk()
-        self.recv_full_payload_inputs(scheduler_output)
-        with self._lock:
-            local_payloads = {
-                rid: dict(payload) for rid, payload in self._local_stage_payload_cache.items()
-            }
-        for rid, payload in local_payloads.items():
-            if rid in self.requests:
-                self.model_intermediate_buffer[rid] = payload
-                self.requests[rid].additional_information_cpu = payload
+        if plane is not None:
+            self._sync_native_data_plane_payloads(scheduler_output)
+        else:
+            if self._async_chunk:
+                for request in getattr(scheduler_output, "pending_input_registrations", []):
+                    self.register_chunk_recv(request)
+                self.recv_chunk()
+            self.recv_full_payload_inputs(scheduler_output)
+            with self._lock:
+                local_payloads = {
+                    rid: dict(payload) for rid, payload in self._local_stage_payload_cache.items()
+                }
+            for rid, payload in local_payloads.items():
+                if rid in self.requests:
+                    self.model_intermediate_buffer[rid] = payload
+                    self.requests[rid].additional_information_cpu = payload
 
     def _sampling_metadata(self, ids, vocab_size):
         params = [self.requests[rid].sampling_params for rid in ids]
@@ -258,6 +369,7 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
         self.input_batch.req_ids = ids
         self.input_batch.req_id_to_index = {rid: i for i, rid in enumerate(ids)}
         tokens, positions, starts, lengths = [], [], [0], []
+        token_ranges = {}
         for rid in ids:
             state = self.requests[rid]
             count = scheduler_output.num_scheduled_tokens[rid]
@@ -265,11 +377,15 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
             history = state.prompt_token_ids + state.output_token_ids
             segment = history[begin : begin + count]
             if len(segment) != count:
-                raise RuntimeError("scheduler scheduled tokens missing from request state")
+                if self.is_generation and not history and begin == 0 and count == 1:
+                    segment = [0]
+                else:
+                    raise RuntimeError("scheduler scheduled tokens missing from request state")
             tokens.extend(segment)
             positions.extend(range(begin, begin + count))
             starts.append(len(tokens))
             lengths.append(begin + count)
+            token_ranges[rid] = (begin, begin + count)
         input_ids = torch.tensor(tokens, dtype=torch.long, device=self.device)
         position_ids = torch.tensor(positions, dtype=torch.long, device=self.device)
         query_starts = torch.tensor(starts, dtype=torch.int32, device=self.device)
@@ -359,7 +475,9 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
             req_ids=ids,
         )
         update = getattr(self.model, "update_decode_step_metadata", None)
-        if getattr(self.model, "supports_omni_decode_step_metadata", False) and callable(update):
+        finish_decode = getattr(self.model, "finish_decode_step_forward", None)
+        use_decode_metadata = bool(getattr(self.model, "supports_omni_decode_step_metadata", False))
+        if use_decode_metadata and callable(update):
             update(
                 input_ids=input_ids,
                 positions=position_ids,
@@ -384,16 +502,22 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
                 forward_kwargs = {
                     key: value for key, value in kwargs.items() if key in signature.parameters
                 }
-            output = self.model(**forward_kwargs)
+            try:
+                output = self.model(**forward_kwargs)
+            finally:
+                if use_decode_metadata and callable(finish_decode):
+                    finish_decode()
             if isinstance(output, OmniOutput):
                 hidden = output.text_hidden_states
             else:
                 hidden = output
             make_output = getattr(self.model, "make_omni_output", None)
-            if callable(make_output) and not self.is_generation:
+            if callable(make_output) and (
+                not self.is_generation or not isinstance(output, OmniOutput)
+            ):
                 # Model-owned sampling may append terminal audio to this step's payload.
                 output = make_output(output, **kwargs)
-            sampled = []
+            sampled = [[] for _ in ids]
             if not self.is_generation:
                 sample_hidden = hidden[
                     torch.tensor([end - 1 for end in starts[1:]], device=self.device)
@@ -439,6 +563,8 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
                     if isinstance(sample, torch.Tensor):
                         from vllm.v1.outputs import SamplerOutput
 
+                        if sample.ndim == 1:
+                            sample = sample.unsqueeze(-1)
                         sample = SamplerOutput(
                             sampled_token_ids=sample,
                             logprobs_tensors=None,
@@ -460,10 +586,12 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
                             self.model, "finalize_multimodal_outputs_from_cpu_snapshot", None
                         )
                         if callable(finalize_multimodal):
-                            multimodal_outputs = finalize_multimodal(multimodal_outputs)
+                            multimodal_outputs = finalize_multimodal(
+                                build_mm_cpu(multimodal_outputs)
+                            )
                         output = output._replace(multimodal_outputs=multimodal_outputs)
             postprocess = getattr(self.model, "postprocess", None)
-            if callable(postprocess):
+            if callable(postprocess) and getattr(self.model, "has_postprocess", True):
                 for i, rid in enumerate(ids):
                     updates = postprocess(
                         hidden[starts[i] : starts[i + 1]], **self.model_intermediate_buffer[rid]
@@ -516,7 +644,28 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
             payloads.append(snapshot_mm_payload(payload))
         for payload in payloads:
             self._validate_payload(payload)
-        if not self._async_chunk and self._should_accumulate_full_payload_output():
+        if (
+            self._omni_data_plane is None
+            and not self._async_chunk
+            and self._should_accumulate_full_payload_output()
+        ):
             for rid, payload in zip(ids, payloads, strict=True):
                 self.accumulate_full_payload_output(rid, payload, self.requests[rid])
-        return self._output(ids, sampled, payloads)
+        pending_generation_req_ids = None
+        if self.is_generation:
+            get_pending = getattr(self.model, "get_pending_generation_request_ids", None)
+            if callable(get_pending):
+                pending_generation_req_ids = set(ids).intersection(get_pending())
+        return self._output(
+            ids,
+            sampled,
+            payloads,
+            full_payload_token_ranges=(
+                token_ranges
+                if self._omni_data_plane is not None
+                and not self._async_chunk
+                and not self.is_generation
+                else None
+            ),
+            pending_generation_req_ids=pending_generation_req_ids,
+        )

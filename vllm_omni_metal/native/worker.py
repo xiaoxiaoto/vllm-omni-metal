@@ -181,6 +181,20 @@ class MetalNativeWorker(OmniWorkerMixin, WorkerBase):
         check = getattr(self.get_model(), "encoder_loaded", None)
         return bool(check()) if callable(check) else False
 
+    def get_stage_post_warmup_memory_stats(self):
+        if self.rank != 0:
+            return None
+        get_stats = getattr(self.get_model(), "get_stage_post_warmup_memory_stats", None)
+        if not callable(get_stats):
+            return None
+        stats = get_stats()
+        if stats is None:
+            return None
+        return {
+            "allocated_bytes": stats.allocated_bytes,
+            "reserved_bytes": stats.reserved_bytes,
+        }
+
 
 class MetalARWorker(MetalNativeWorker):
     pass
