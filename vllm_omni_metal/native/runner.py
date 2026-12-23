@@ -456,6 +456,11 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
                         multimodal_outputs=output.multimodal_outputs,
                     )
                     if multimodal_outputs is not None:
+                        finalize_multimodal = getattr(
+                            self.model, "finalize_multimodal_outputs_from_cpu_snapshot", None
+                        )
+                        if callable(finalize_multimodal):
+                            multimodal_outputs = finalize_multimodal(multimodal_outputs)
                         output = output._replace(multimodal_outputs=multimodal_outputs)
             postprocess = getattr(self.model, "postprocess", None)
             if callable(postprocess):

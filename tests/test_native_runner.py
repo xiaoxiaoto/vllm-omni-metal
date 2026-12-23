@@ -214,13 +214,17 @@ def test_post_sample_multimodal_outputs_replaces_forward_payload(runner):
             assert invalid_req_indices == []
             assert multimodal_outputs["model_outputs"][0].item() == -1.0
             return {
-                "model_outputs": [torch.tensor([42.0])],
-                "meta": {"req_id": ["a"], "sparse_audio": ["1"]},
+                "_higgs_audio_snapshot": torch.tensor([[42, 43]], dtype=torch.int32),
+                "_higgs_invalid_rows": (),
             }
+
+        def finalize_multimodal_outputs_from_cpu_snapshot(self, payload):
+            assert payload["_higgs_audio_snapshot"].tolist() == [[42, 43]]
+            return {"codes": {"audio": [payload["_higgs_audio_snapshot"]]}}
 
     runner.model = ModelWithSampledPayload()
     result = runner.execute_model(make_output([request("a", [1])], {"a": 1}))
-    assert result.inter_stage_outputs[0]["model_outputs"].item() == 42.0
+    assert result.inter_stage_outputs[0]["codes.audio"].tolist() == [[42, 43]]
 
 
 def test_terminal_audio_from_model_sampler_is_routed_by_request_id(runner):
