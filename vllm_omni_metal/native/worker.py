@@ -90,6 +90,8 @@ class MetalNativeWorker(OmniWorkerMixin, WorkerBase):
     def determine_available_memory(self):
         gc.collect()
         MetalOmniPlatform.synchronize()
+        if torch.backends.mps.is_available():
+            MetalOmniPlatform.empty_cache()
         free, total = MetalOmniPlatform.get_device_memory()
         requested = self.cache_config.kv_cache_memory_bytes
         if requested is not None:

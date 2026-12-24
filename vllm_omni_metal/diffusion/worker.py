@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Reuse Omni's loader, scheduler, output transport and worker lifecycle."""
 
+import torch
 from vllm_omni.diffusion.registry import initialize_model
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 
 from vllm_omni_metal.diffusion.config import validate_config
+from vllm_omni_metal.execution.autorelease import autorelease_pool
 from vllm_omni_metal.execution.runtime import pipeline_runtime
+from vllm_omni_metal.platform import MetalOmniPlatform
 from vllm_omni_metal.quantization.runtime import configure_model_quantization
 
 
@@ -68,6 +71,36 @@ class MetalDiffusionModelRunner(DiffusionModelRunner):
         self.pipeline = pipeline
         configure_model_quantization(pipeline, self.od_config, runtime="mlx")
         self.model_memory_usage = max(0, mx.get_active_memory() - before)
+
+    def _reclaim_mps_cache_if_torch(self) -> None:
+        if pipeline_runtime(self.od_config) == "torch" and torch.backends.mps.is_available():
+            MetalOmniPlatform.empty_cache()
+
+    def execute_model(self, req, kv_prefetch_job=None, diffusion_kv_metadata=None):
+        with autorelease_pool():
+            try:
+                return super().execute_model(
+                    req,
+                    kv_prefetch_job=kv_prefetch_job,
+                    diffusion_kv_metadata=diffusion_kv_metadata,
+                )
+            finally:
+                self._reclaim_mps_cache_if_torch()
+
+    def execute_model_batch(self, scheduler_output, od_config):
+        with autorelease_pool():
+            try:
+                return super().execute_model_batch(scheduler_output, od_config)
+            finally:
+                self._reclaim_mps_cache_if_torch()
+
+    def execute_stepwise(self, scheduler_output):
+        with autorelease_pool():
+            try:
+                return super().execute_stepwise(scheduler_output)
+            finally:
+                if not getattr(self, "state_cache", None):
+                    self._reclaim_mps_cache_if_torch()
 
     def _sample_peak_memory_mb(self) -> float:
         # shortcut: MPS has no peak allocator API; add telemetry when PyTorch exposes one.

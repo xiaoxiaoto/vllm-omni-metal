@@ -25,8 +25,10 @@ from vllm_omni.worker_v2.omni_ar_model_runner import _ensure_tensor_values
 from vllm_omni.worker_v2.omni_data_plane import OmniRunnerDataPlane
 from vllm_omni.worker_v2.warmup import is_warmup_request
 
+from vllm_omni_metal.execution.autorelease import autorelease_pool
 from vllm_omni_metal.native.attention import MetalAttentionMetadata
 from vllm_omni_metal.native.compat import adapt_mps_capture_queries
+from vllm_omni_metal.platform import MetalOmniPlatform
 from vllm_omni_metal.quantization.runtime import configure_model_quantization
 
 
@@ -285,6 +287,8 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
                 if rid in self.requests:
                     self.model_intermediate_buffer[rid] = payload
                     self.requests[rid].additional_information_cpu = payload
+        if finished and not self.requests and self.device.type == "mps":
+            MetalOmniPlatform.empty_cache()
 
     def _sampling_metadata(self, ids, vocab_size):
         params = [self.requests[rid].sampling_params for rid in ids]
@@ -362,6 +366,10 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
 
     @torch.inference_mode()
     def execute_model(self, scheduler_output):
+        with autorelease_pool():
+            return self._execute_model_step(scheduler_output)
+
+    def _execute_model_step(self, scheduler_output):
         self._update_states(scheduler_output)
         ids = [rid for rid, count in scheduler_output.num_scheduled_tokens.items() if count > 0]
         if not ids:
