@@ -61,18 +61,7 @@ def paged_attention(query, key, value, cache, metadata, scale, sliding_window, o
     if output is not None:
         validate_output(output, query, key, value, cache)
 
-    width = max((length + cache.shape[2] - 1) // cache.shape[2] for length in metadata.seq_lens)
-    tables = []
-    slots = []
-    for request, length in enumerate(metadata.seq_lens):
-        begin, end = metadata.query_start_loc[request : request + 2]
-        pages = (length + cache.shape[2] - 1) // cache.shape[2]
-        table = metadata.block_tables[request][:pages]
-        tables.append(table + [0] * (width - pages))
-        slots.extend(
-            table[pos // cache.shape[2]] * cache.shape[2] + pos % cache.shape[2]
-            for pos in range(length - (end - begin), length)
-        )
+    block_size = cache.shape[2]
     if native is not None:
         if (
             max(cache.stride(1), cache.stride(3), heads * head_size, key.shape[1] * head_size)
@@ -86,25 +75,59 @@ def paged_attention(query, key, value, cache, metadata, scale, sliding_window, o
             if output is not None and output.is_contiguous()
             else torch.empty_like(query, memory_format=torch.contiguous_format)
         )
-        sequences = len(metadata.seq_lens)
-        table_elements = sequences * width
-        # One asynchronous transfer for the int32 metadata; keep copies on the Torch stream.
-        packed = torch.tensor(
-            [block for table in tables for block in table]
-            + metadata.seq_lens
-            + metadata.query_start_loc,
-            dtype=torch.int32,
-        ).to(query.device, non_blocking=True)
+        cache_key = (block_size, query.device)
+        prepared_cache = getattr(metadata, "_mps_prepared_cache", None)
+        prepared = prepared_cache.get(cache_key) if prepared_cache is not None else None
+        if prepared is None:
+            width = max((length + block_size - 1) // block_size for length in metadata.seq_lens)
+            tables = []
+            slots = []
+            for request, length in enumerate(metadata.seq_lens):
+                begin, end = metadata.query_start_loc[request : request + 2]
+                pages = (length + block_size - 1) // block_size
+                table = metadata.block_tables[request][:pages]
+                tables.append(table + [0] * (width - pages))
+                slots.extend(
+                    table[pos // block_size] * block_size + pos % block_size
+                    for pos in range(length - (end - begin), length)
+                )
+            sequences = len(metadata.seq_lens)
+            table_elements = sequences * width
+            # One asynchronous transfer for int32 metadata and one for int64 slots,
+            # shared across all attention layers in the same KV group for this step.
+            packed = torch.tensor(
+                [block for table in tables for block in table]
+                + metadata.seq_lens
+                + metadata.query_start_loc,
+                dtype=torch.int32,
+            ).to(query.device, non_blocking=True)
+            slots_tensor = torch.tensor(slots, dtype=torch.int64).to(
+                query.device, non_blocking=True
+            )
+            prepared = (
+                slots_tensor,
+                packed[:table_elements].view(sequences, width),
+                packed[table_elements : table_elements + sequences],
+                packed[table_elements + sequences :],
+            )
+            if prepared_cache is None:
+                try:
+                    metadata._mps_prepared_cache = {cache_key: prepared}
+                except AttributeError:
+                    pass
+            else:
+                prepared_cache[cache_key] = prepared
+        slots_tensor, block_tables_tensor, seq_lens_tensor, query_start_tensor = prepared
         native.forward(
             query.contiguous(),
             key.contiguous(),
             value.contiguous(),
             cache[0],
             cache[1],
-            torch.tensor(slots, dtype=torch.int64).to(query.device, non_blocking=True),
-            packed[:table_elements].view(sequences, width),
-            packed[table_elements : table_elements + sequences],
-            packed[table_elements + sequences :],
+            slots_tensor,
+            block_tables_tensor,
+            seq_lens_tensor,
+            query_start_tensor,
             result,
             max_length,
             scale,
@@ -117,6 +140,19 @@ def paged_attention(query, key, value, cache, metadata, scale, sliding_window, o
                 output.copy_(result.reshape_as(output))
             return output
         return result.reshape(rows, -1)
+
+    width = max((length + block_size - 1) // block_size for length in metadata.seq_lens)
+    tables = []
+    slots = []
+    for request, length in enumerate(metadata.seq_lens):
+        begin, end = metadata.query_start_loc[request : request + 2]
+        pages = (length + block_size - 1) // block_size
+        table = metadata.block_tables[request][:pages]
+        tables.append(table + [0] * (width - pages))
+        slots.extend(
+            table[pos // block_size] * block_size + pos % block_size
+            for pos in range(length - (end - begin), length)
+        )
 
     import mlx.core as mx
     from vllm_metal.metal import get_ops

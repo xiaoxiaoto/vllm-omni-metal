@@ -17,7 +17,7 @@ Apple Silicon 上的 **vLLM-Omni out-of-tree Metal 后端**，复用上游模型
 
 原生 Higgs 验收使用上游 Talker → Code2Wav，**不是 mlx-audio 融合 facade**。语音接口返回 24 kHz、3.08 秒有限非静音 PCM16 WAV，同 seed 输出字节一致；这不等于听感或内容准确率评估通过。
 
-**通用执行后端不等于所有 Omni 模型和功能都已移植。** 当前原生路径限单 MPS 设备、`uni`、同步调度、未量化 dense decoder attention。encoder multimodal 输入、prompt embeddings、auxiliary Talker MTP、prefix/model-state caching、logprobs、structured decoding、LoRA、跨引擎 KV、睡眠和 offload 未支持。CUDA/Triton 专用模型算子仍需独立移植；不自动 CPU fallback。
+**通用执行后端不等于所有 Omni 模型和功能都已移植。** 当前原生路径限单 MPS 设备、`uni`、同步调度、未量化 dense decoder attention；无状态 dense AR 模型支持只读 KV `enable_prefix_caching=true`（跨请求共享只读前缀块、写入块仍严禁别名），有状态 Omni 模型（`preprocess`/`postprocess`/`prepare_runner_inputs` 或 `LLM_GENERATION`）继续显式拒绝 model-state prefix caching。encoder multimodal 输入、prompt embeddings、auxiliary Talker MTP、logprobs、structured decoding、LoRA、跨引擎 KV、睡眠和 offload 未支持。CUDA/Triton 专用模型算子仍需独立移植；不自动 CPU fallback。
 
 显式 `execution.streaming.StreamedLinear` 另支持普通 dense Linear 的磁盘后备执行：
 离线逐投影导出 CPU 原精度权重，MPS 按完整输入维度、输出行分块读取与计算。
@@ -198,7 +198,7 @@ vllm-omni --help
 
 `./install.sh --with-mps-attention` 显式构建并验证 host launcher；`--with-aot-kernels` 显式准备通用 elementwise/diffusion AOT，需要已有 Metal compiler；`--with-ane` 只准备 CoreML host 工具，不表示 ANE 已通过模型校准。普通安装不编译。安装校验/构建使用所选环境 `-I`，忽略 cwd/PYTHONPATH；源码、curl 脚本与 Formula 分发同一组 native 资源，但未发布远端入口不会自动包含本地改动。
 
-通用 AOT 入口已干净切换为 `vllm_omni_metal.ops.aot_kernels`，不保留旧模块或 CLI 别名。外部适配器须同步更新 import，再重新安装并显式重建；新缓存位于 `aot/elementwise` 和 `aot/diffusion`，旧缓存保留但不复用或搬移冒充新身份。源码及许可资源为 `_native/elementwise.metal` 和 `_native/THIRD_PARTY_NOTICES.md`。本次命名迁移不激活部署、不重启服务、不发布远端，也不声明新的数值或性能结果；详见[切换步骤](docs/installation.md#通用-aot-命名切换)。
+通用 AOT 入口已干净切换为 `vllm_omni_metal.ops.aot_kernels`，不保留旧模块或 CLI 别名。外部适配器须同步更新 import，再重新安装并显式重建；新缓存位于 `aot/elementwise`、`aot/diffusion` 和可选的 `aot/quantized_matmul`（通过 `python -I -m vllm_omni_metal.ops.aot_kernels --quantized` 显式构建，为 `QuantizedLinear` 提供零 Torch↔MLX 桥接的 Torch-stream W4A16/W8A16 推理，缺产物时自动保留原 MLX 桥接路径），旧缓存保留但不复用或搬移冒充新身份。源码及许可资源为 `_native/elementwise.metal`、`_native/quantized_matmul.metal` 和 `_native/THIRD_PARTY_NOTICES.md`。本次命名迁移不激活部署、不重启服务、不发布远端，也不声明新的数值或性能结果；详见[切换步骤](docs/installation.md#通用-aot-命名切换)。
 
 ### Homebrew 与 curl
 
@@ -283,7 +283,7 @@ VLLM_OMNI_METAL_NATIVE_MODEL=/path/to/local/higgs-checkpoint \
 `vllm_omni_metal/` 按功能分包：`execution/` 管执行与兼容层，`native/` 管原生 scheduler/runner/attention，`diffusion/` 管 diffusion 配置、worker 与显式算子，`ops/` 管通用 GPU 算子及构建入口，`ane/` 管 ANE runtime、离线构建与缓存。包初始化保持惰性，不重新导出旧模块；顶层仅保留 `__init__.py`、`platform.py` 和原位 `_native/` 资源。外部适配器的迁移要求见[安装说明](docs/installation.md#内部-api-功能分包切换)。
 
 - `platform.py`：MPS 设备、内存和 worker 选择。
-- `native/worker.py` / `native/runner.py`：原生 scheduler-driven worker、加载、KV 布局、请求状态、采样 hook、CPU payload 与上游传输。
+- `native/worker.py` / `native/runner.py` / `native/profiler.py` / `native/spec_decode.py`：原生 scheduler-driven worker、加载、KV 布局、请求状态、采样 hook、CPU payload、上游传输、可选可逆的关键路径与 Roofline 剖析器（`examples/benchmarks/profile_native_ar.py`），以及无状态 dense AR 的通用 N-gram 投机解码（`speculative_config={"method": "ngram", ...}`，含无损贪心/随机拒绝采样验证；有状态 Omni 模型及其他 draft 方法继续显式拒绝）。
 - `native/attention.py` / `ops/metal_attention.py`：全 batch 输入校验后按算子参数选择上游分页 Metal kernel 或 MPS SDPA；保留实际 KV offset/strides、causal offset、GQA 和请求隔离。
 - `execution/shm_connector.py`：Metal worker 中的 POSIX SHM 兼容实现；私有临时锁目录、短物理名字和长度帧，避开 Linux `/dev/shm` 假设。
 - `native/compat.py`：只在 MPS 模型实例上克隆包含 CUDA capture 查询的方法；原始 class/module 和 `torch.cuda` 不变，范围检查继续执行。

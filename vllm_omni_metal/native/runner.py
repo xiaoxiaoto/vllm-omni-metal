@@ -28,6 +28,11 @@ from vllm_omni.worker_v2.warmup import is_warmup_request
 from vllm_omni_metal.execution.autorelease import autorelease_pool
 from vllm_omni_metal.native.attention import MetalAttentionMetadata
 from vllm_omni_metal.native.compat import adapt_mps_capture_queries
+from vllm_omni_metal.native.spec_decode import (
+    NgramDraftProposer,
+    verify_draft_tokens_greedy,
+    verify_draft_tokens_stochastic,
+)
 from vllm_omni_metal.platform import MetalOmniPlatform
 from vllm_omni_metal.quantization.runtime import configure_model_quantization
 
@@ -76,6 +81,54 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
             self.init_omni_connectors(self.model_config)
         self.sampler = Sampler()
         self.is_generation = getattr(self.model_config, "worker_type", None) == "generation"
+        self._forward_sig_cache = None
+        self._sample_sig_cache = None
+        self._greedy_sampling_cache = {}
+        self._logitsprocs = LogitsProcessors()
+        self._has_aot_quantized_layers = False
+        self._pending_draft_token_ids = None
+        spec_cfg = getattr(self.vllm_config, "speculative_config", None)
+        self._spec_proposer = (
+            NgramDraftProposer(
+                num_speculative_tokens=int(spec_cfg.num_speculative_tokens),
+                prompt_lookup_max=int(getattr(spec_cfg, "prompt_lookup_max", None) or 4),
+                prompt_lookup_min=int(getattr(spec_cfg, "prompt_lookup_min", None) or 1),
+            )
+            if spec_cfg is not None and getattr(spec_cfg, "method", None) == "ngram"
+            else None
+        )
+
+    def take_draft_token_ids(self):
+        drafts = self._pending_draft_token_ids
+        self._pending_draft_token_ids = None
+        return drafts
+
+    def _has_stateful_model_hooks(self):
+        model = self.model
+        if self.is_generation:
+            return True
+        if model is None:
+            return False
+        return bool(
+            callable(getattr(model, "preprocess", None))
+            or callable(getattr(model, "preprocess_batch", None))
+            or callable(getattr(model, "prepare_runner_inputs", None))
+            or (
+                callable(getattr(model, "postprocess", None))
+                and getattr(model, "has_postprocess", True)
+            )
+        )
+
+    def _forward_signature_info(self):
+        forward = self.model.forward
+        cached = self._forward_sig_cache
+        if cached is not None and cached[0] == forward:
+            return cached[1], cached[2]
+        sig = inspect.signature(forward)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        param_names = frozenset(sig.parameters)
+        self._forward_sig_cache = (forward, has_var_kw, param_names)
+        return has_var_kw, param_names
 
     def set_omni_connector_output_sink(self, sink):
         if self._omni_data_plane is not None:
@@ -151,7 +204,20 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
             raise RuntimeError("native model weights were not loaded onto the target device")
         if self.device.type == "mps":
             adapt_mps_capture_queries(self.model)
+        if self.vllm_config.cache_config.enable_prefix_caching and self._has_stateful_model_hooks():
+            raise NotImplementedError(
+                "native Metal model-state prefix caching is not yet implemented"
+            )
+        if self._spec_proposer is not None and (
+            self._has_stateful_model_hooks() or getattr(self.model, "prefer_model_sampler", False)
+        ):
+            raise NotImplementedError(
+                "native Metal speculative decoding is unsupported for stateful Omni models"
+            )
         configure_model_quantization(self.model, self.vllm_config, runtime="torch")
+        self._has_aot_quantized_layers = any(
+            getattr(m, "_aot_backend", False) for m in self.model.modules()
+        )
 
     def _output(
         self,
@@ -246,6 +312,10 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
                 deserialize_additional_information(getattr(data, "additional_information", None))
                 or {}
             )
+            if data.num_computed_tokens > 0 and (self._has_stateful_model_hooks() or info):
+                raise NotImplementedError(
+                    "native Metal model-state prefix caching is not yet implemented"
+                )
             self.model_intermediate_buffer[data.req_id] = info
             state.additional_information_cpu = info
         cached = scheduler_output.scheduled_cached_reqs
@@ -323,9 +393,44 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
                         raise ValueError("allowed token outside model vocabulary")
                     allowed[i].fill_(True)
                     allowed[i, p.allowed_token_ids] = False
+        all_greedy = all(p.temperature == 0 for p in params)
+        if (
+            all_greedy
+            and no_penalties
+            and allowed is None
+            and not any(p.bad_words_token_ids for p in params)
+            and all(self.requests[rid].generator is None for rid in ids)
+        ):
+            cache_key = (len(ids), vocab_size, self.device)
+            cached = self._greedy_sampling_cache.get(cache_key)
+            if cached is None:
+                zeros = torch.zeros(len(ids), dtype=torch.float32, device=self.device)
+                ones = torch.ones(len(ids), dtype=torch.float32, device=self.device)
+                top_k = torch.full((len(ids),), vocab_size, dtype=torch.int32, device=self.device)
+                cached = (zeros, ones, top_k)
+                self._greedy_sampling_cache[cache_key] = cached
+            zeros, ones, top_k = cached
+            return SamplingMetadata(
+                temperature=zeros,
+                all_greedy=True,
+                all_random=False,
+                top_p=ones,
+                top_k=top_k,
+                generators={},
+                max_num_logprobs=None,
+                no_penalties=True,
+                prompt_token_ids=None,
+                frequency_penalties=zeros,
+                presence_penalties=zeros,
+                repetition_penalties=ones,
+                output_token_ids=histories,
+                allowed_token_ids_mask=None,
+                bad_words_token_ids={},
+                logitsprocs=self._logitsprocs,
+            )
         return SamplingMetadata(
             temperature=tensor([p.temperature for p in params]),
-            all_greedy=all(p.temperature == 0 for p in params),
+            all_greedy=all_greedy,
             all_random=all(p.temperature > 0 for p in params),
             top_p=tensor([p.top_p for p in params]),
             top_k=torch.tensor(
@@ -349,7 +454,7 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
             bad_words_token_ids={
                 i: p.bad_words_token_ids for i, p in enumerate(params) if p.bad_words_token_ids
             },
-            logitsprocs=LogitsProcessors(),
+            logitsprocs=self._logitsprocs,
         )
 
     @staticmethod
@@ -378,25 +483,46 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
         self.input_batch.req_id_to_index = {rid: i for i, rid in enumerate(ids)}
         tokens, positions, starts, lengths = [], [], [0], []
         token_ranges = {}
+        scheduled_spec = getattr(scheduler_output, "scheduled_spec_decode_tokens", None) or {}
         for rid in ids:
             state = self.requests[rid]
             count = scheduler_output.num_scheduled_tokens[rid]
             begin = state.num_computed_tokens
+            spec_tokens = list(scheduled_spec.get(rid) or ())
+            normal_count = count - len(spec_tokens)
+            if normal_count <= 0:
+                raise RuntimeError("scheduled speculative tokens exceed scheduled token count")
             history = state.prompt_token_ids + state.output_token_ids
-            segment = history[begin : begin + count]
-            if len(segment) != count:
-                if self.is_generation and not history and begin == 0 and count == 1:
+            segment = history[begin : begin + normal_count]
+            if len(segment) != normal_count:
+                if self.is_generation and not history and begin == 0 and normal_count == 1:
                     segment = [0]
                 else:
                     raise RuntimeError("scheduler scheduled tokens missing from request state")
+            if spec_tokens:
+                segment = segment + spec_tokens
             tokens.extend(segment)
             positions.extend(range(begin, begin + count))
             starts.append(len(tokens))
             lengths.append(begin + count)
             token_ranges[rid] = (begin, begin + count)
-        input_ids = torch.tensor(tokens, dtype=torch.long, device=self.device)
-        position_ids = torch.tensor(positions, dtype=torch.long, device=self.device)
-        query_starts = torch.tensor(starts, dtype=torch.int32, device=self.device)
+        packed_inputs = torch.tensor([tokens, positions], dtype=torch.long, device=self.device)
+        input_ids = packed_inputs[0]
+        position_ids = packed_inputs[1]
+        has_var_kw, forward_params = self._forward_signature_info()
+        make_output = getattr(self.model, "make_omni_output", None)
+        use_decode_metadata = bool(getattr(self.model, "supports_omni_decode_step_metadata", False))
+        need_query_starts = (
+            use_decode_metadata
+            or callable(make_output)
+            or has_var_kw
+            or "omni_query_start_loc" in forward_params
+        )
+        query_starts = (
+            torch.tensor(starts, dtype=torch.int32, device=self.device)
+            if need_query_starts
+            else None
+        )
         preprocess_batch = getattr(self.model, "preprocess_batch", None)
         if callable(preprocess_batch):
             with set_current_vllm_config(self.vllm_config):
@@ -484,7 +610,6 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
         )
         update = getattr(self.model, "update_decode_step_metadata", None)
         finish_decode = getattr(self.model, "finish_decode_step_forward", None)
-        use_decode_metadata = bool(getattr(self.model, "supports_omni_decode_step_metadata", False))
         if use_decode_metadata and callable(update):
             update(
                 input_ids=input_ids,
@@ -492,26 +617,33 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
                 omni_query_start_loc=query_starts,
                 req_ids=ids,
             )
-        context = {
-            name: MetalAttentionMetadata(
-                starts, lengths, [self.requests[rid].block_ids[group] for rid in ids]
-            )
-            for name, group in self.kv_group_ids.items()
-        }
+        group_metadata = {}
+        context = {}
+        for name, group in self.kv_group_ids.items():
+            meta = group_metadata.get(group)
+            if meta is None:
+                meta = MetalAttentionMetadata(
+                    starts, lengths, [self.requests[rid].block_ids[group] for rid in ids]
+                )
+                group_metadata[group] = meta
+            context[name] = meta
         with (
             set_current_vllm_config(self.vllm_config),
             set_forward_context(context, self.vllm_config, num_tokens=len(tokens)),
         ):
-            signature = inspect.signature(self.model.forward)
-            forward_kwargs = kwargs
-            if not any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in signature.parameters.values()
-            ):
-                forward_kwargs = {
-                    key: value for key, value in kwargs.items() if key in signature.parameters
-                }
+            forward_kwargs = (
+                kwargs
+                if has_var_kw
+                else {key: value for key, value in kwargs.items() if key in forward_params}
+            )
             try:
-                output = self.model(**forward_kwargs)
+                if self._has_aot_quantized_layers:
+                    from vllm_omni_metal.ops.aot_kernels import step_quantized_finite_scope
+
+                    with step_quantized_finite_scope(self.device):
+                        output = self.model(**forward_kwargs)
+                else:
+                    output = self.model(**forward_kwargs)
             finally:
                 if use_decode_metadata and callable(finish_decode):
                     finish_decode()
@@ -519,7 +651,6 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
                 hidden = output.text_hidden_states
             else:
                 hidden = output
-            make_output = getattr(self.model, "make_omni_output", None)
             if callable(make_output) and (
                 not self.is_generation or not isinstance(output, OmniOutput)
             ):
@@ -527,61 +658,139 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
                 output = make_output(output, **kwargs)
             sampled = [[] for _ in ids]
             if not self.is_generation:
-                sample_hidden = hidden[
-                    torch.tensor([end - 1 for end in starts[1:]], device=self.device)
-                ]
-                logits = self.model.compute_logits(sample_hidden)
-                metadata = self._sampling_metadata(ids, logits.shape[-1])
-                for i, rid in enumerate(ids):
-                    state = self.requests[rid]
-                    params = state.sampling_params
-                    if params.logit_bias:
-                        for token, bias in params.logit_bias.items():
-                            if token < 0 or token >= logits.shape[-1]:
-                                raise ValueError("logit bias token outside model vocabulary")
-                            logits[i, token] += bias
-                    if len(state.output_token_ids) < params.min_tokens:
-                        stops = [
-                            token
-                            for token in params.all_stop_token_ids
-                            if 0 <= token < logits.shape[-1]
-                        ]
-                        logits[i, stops] = float("-inf")
-                self.input_batch.sampling_metadata = metadata
-                if getattr(self.model, "prefer_model_sampler", False):
-                    model_sample = self.model.sample
-                    if "sample_text" in inspect.signature(model_sample).parameters:
-                        sample_method = model_sample
-
-                        def sample_with_text(logits, sampling_metadata, **kwargs):
-                            kwargs["sample_text"] = lambda text_logits: self.sampler(
-                                text_logits, sampling_metadata
-                            ).sampled_token_ids
-                            return sample_method(logits, sampling_metadata, **kwargs)
-
-                        model_sample = sample_with_text
-                    sample = call_model_sampler(
-                        self.model,
-                        model_sample,
-                        logits,
-                        metadata,
-                        input_batch=self.input_batch,
-                        requests=self.requests,
-                    )
-                    if isinstance(sample, torch.Tensor):
-                        from vllm.v1.outputs import SamplerOutput
-
-                        if sample.ndim == 1:
-                            sample = sample.unsqueeze(-1)
-                        sample = SamplerOutput(
-                            sampled_token_ids=sample,
-                            logprobs_tensors=None,
-                        )
+                has_spec_verify = any(scheduled_spec.get(rid) for rid in ids)
+                if has_spec_verify:
+                    sampled = []
+                    for i, rid in enumerate(ids):
+                        state = self.requests[rid]
+                        params = state.sampling_params
+                        spec_tokens = list(scheduled_spec.get(rid) or ())
+                        end = starts[i + 1]
+                        if spec_tokens:
+                            k = len(spec_tokens)
+                            req_logits = self.model.compute_logits(hidden[end - k - 1 : end])
+                            if params.logit_bias:
+                                for token, bias in params.logit_bias.items():
+                                    if token < 0 or token >= req_logits.shape[-1]:
+                                        raise ValueError(
+                                            "logit bias token outside model vocabulary"
+                                        )
+                                    req_logits[:, token] += bias
+                            if len(state.output_token_ids) < params.min_tokens:
+                                stops = [
+                                    token
+                                    for token in params.all_stop_token_ids
+                                    if 0 <= token < req_logits.shape[-1]
+                                ]
+                                for step_idx in range(k + 1):
+                                    if len(state.output_token_ids) + step_idx < params.min_tokens:
+                                        req_logits[step_idx, stops] = float("-inf")
+                            if params.temperature == 0:
+                                accepted = verify_draft_tokens_greedy(req_logits, spec_tokens)
+                            else:
+                                accepted = verify_draft_tokens_stochastic(
+                                    req_logits,
+                                    spec_tokens,
+                                    temperature=params.temperature,
+                                    top_p=params.top_p,
+                                    top_k=params.top_k,
+                                    generator=state.generator,
+                                )
+                            sampled.append(accepted)
+                        else:
+                            req_logits = self.model.compute_logits(hidden[end - 1 : end])
+                            req_meta = self._sampling_metadata([rid], req_logits.shape[-1])
+                            req_sample = self.sampler(req_logits, req_meta)
+                            sampled.append(req_sample.sampled_token_ids[0].cpu().tolist())
+                    for rid, row in zip(ids, sampled, strict=True):
+                        self.requests[rid].output_token_ids.extend(row)
                 else:
-                    sample = self.sampler(logits, metadata)
-                sampled = sample.sampled_token_ids.cpu().tolist()
-                for rid, row in zip(ids, sampled, strict=True):
-                    self.requests[rid].output_token_ids.extend(row)
+                    if len(ids) == 1:
+                        sample_hidden = hidden[-1:]
+                    elif starts[-1] == len(ids):
+                        sample_hidden = hidden
+                    else:
+                        sample_hidden = hidden[
+                            torch.tensor([end - 1 for end in starts[1:]], device=self.device)
+                        ]
+                    logits = self.model.compute_logits(sample_hidden)
+                    metadata = self._sampling_metadata(ids, logits.shape[-1])
+                    for i, rid in enumerate(ids):
+                        state = self.requests[rid]
+                        params = state.sampling_params
+                        if params.logit_bias:
+                            for token, bias in params.logit_bias.items():
+                                if token < 0 or token >= logits.shape[-1]:
+                                    raise ValueError("logit bias token outside model vocabulary")
+                                logits[i, token] += bias
+                        if len(state.output_token_ids) < params.min_tokens:
+                            stops = [
+                                token
+                                for token in params.all_stop_token_ids
+                                if 0 <= token < logits.shape[-1]
+                            ]
+                            logits[i, stops] = float("-inf")
+                    self.input_batch.sampling_metadata = metadata
+                    if getattr(self.model, "prefer_model_sampler", False):
+                        model_sample = self.model.sample
+                        sample_cached = self._sample_sig_cache
+                        if sample_cached is not None and sample_cached[0] == model_sample:
+                            has_sample_text = sample_cached[1]
+                        else:
+                            has_sample_text = (
+                                "sample_text" in inspect.signature(model_sample).parameters
+                            )
+                            self._sample_sig_cache = (model_sample, has_sample_text)
+                        if has_sample_text:
+                            sample_method = model_sample
+
+                            def sample_with_text(logits, sampling_metadata, **kwargs):
+                                kwargs["sample_text"] = lambda text_logits: self.sampler(
+                                    text_logits, sampling_metadata
+                                ).sampled_token_ids
+                                return sample_method(logits, sampling_metadata, **kwargs)
+
+                            model_sample = sample_with_text
+                        sample = call_model_sampler(
+                            self.model,
+                            model_sample,
+                            logits,
+                            metadata,
+                            input_batch=self.input_batch,
+                            requests=self.requests,
+                        )
+                        if isinstance(sample, torch.Tensor):
+                            from vllm.v1.outputs import SamplerOutput
+
+                            if sample.ndim == 1:
+                                sample = sample.unsqueeze(-1)
+                            sample = SamplerOutput(
+                                sampled_token_ids=sample,
+                                logprobs_tensors=None,
+                            )
+                    else:
+                        sample = self.sampler(logits, metadata)
+                    sampled = sample.sampled_token_ids.cpu().tolist()
+                    for rid, row in zip(ids, sampled, strict=True):
+                        self.requests[rid].output_token_ids.extend(row)
+                if self._spec_proposer is not None:
+                    from vllm.v1.outputs import DraftTokenIds
+
+                    draft_lists = []
+                    for i, rid in enumerate(ids):
+                        state = self.requests[rid]
+                        if lengths[i] >= len(state.prompt_token_ids):
+                            draft_lists.append(
+                                self._spec_proposer.propose(
+                                    state.prompt_token_ids + state.output_token_ids
+                                )
+                            )
+                        else:
+                            draft_lists.append([])
+                    self._pending_draft_token_ids = DraftTokenIds(
+                        req_ids=list(ids),
+                        draft_token_ids=draft_lists,
+                    )
                 post_sample = getattr(self.model, "post_sample_multimodal_outputs", None)
                 if callable(post_sample) and isinstance(output, OmniOutput):
                     multimodal_outputs = post_sample(
@@ -624,31 +833,36 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
                             "sparse multimodal payload length does not match request ids"
                         )
         mm_cpu = build_mm_cpu(flat_mm)
+        include_hidden = (
+            not sparse
+            and not self.is_generation
+            and getattr(self.model, "omni_pooler_payload_include_hidden", True)
+        )
+        hidden_cpu = hidden.detach().cpu().contiguous() if include_hidden else None
         payloads = []
         for i, rid in enumerate(ids):
             begin, end = starts[i : i + 2]
-            payload = (
-                {}
-                if sparse and rid not in sparse_index
-                else build_omni_mm_payload(
-                    combined_multimodal_outputs=None,
-                    mm_cpu=mm_cpu,
-                    rid=rid,
-                    idx=i,
-                    start=begin,
-                    end=end,
-                    audio_sparse_output=sparse,
-                    sparse_mm_index=sparse_index,
-                    hidden_seq_len=len(tokens),
-                    scheduled_seq_len=len(tokens),
+            if not sparse and not mm_cpu:
+                payload = {}
+            else:
+                payload = (
+                    {}
+                    if sparse and rid not in sparse_index
+                    else build_omni_mm_payload(
+                        combined_multimodal_outputs=None,
+                        mm_cpu=mm_cpu,
+                        rid=rid,
+                        idx=i,
+                        start=begin,
+                        end=end,
+                        audio_sparse_output=sparse,
+                        sparse_mm_index=sparse_index,
+                        hidden_seq_len=len(tokens),
+                        scheduled_seq_len=len(tokens),
+                    )
                 )
-            )
-            if (
-                not sparse
-                and not self.is_generation
-                and getattr(self.model, "omni_pooler_payload_include_hidden", True)
-            ):
-                payload["hidden_states"] = hidden[begin:end].detach().cpu().contiguous()
+            if include_hidden:
+                payload["hidden_states"] = hidden_cpu[begin:end]
             payloads.append(snapshot_mm_payload(payload))
         for payload in payloads:
             self._validate_payload(payload)

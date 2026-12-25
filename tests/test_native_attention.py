@@ -183,6 +183,67 @@ def test_invalid_output_never_mutates_kv(case):
     assert torch.count_nonzero(cache) == 0
 
 
+def test_shared_readonly_prefix_blocks_allowed_and_written_alias_rejected():
+    torch.manual_seed(11)
+    impl = MetalAttentionImpl(2, 4, 0.5, 1)
+    block_size = 2
+    cache = torch.full((2, 6, block_size, 1, 4), float("nan"))
+
+    # Request 0 populates a 2-token prefix in block 0, then 1 suffix token in block 1.
+    prefix_q = torch.randn(2, 2, 4)
+    prefix_k = torch.randn(2, 1, 4)
+    prefix_v = torch.randn(2, 1, 4)
+    impl.forward(
+        None,
+        prefix_q,
+        prefix_k,
+        prefix_v,
+        cache,
+        MetalAttentionMetadata([0, 2], [2], [[0]]),
+    )
+
+    # Two concurrent requests share read-only prefix block 0 while writing distinct blocks 1 and 2.
+    q_suf = torch.randn(2, 2, 4)
+    k_suf = torch.randn(2, 1, 4)
+    v_suf = torch.randn(2, 1, 4)
+    out = impl.forward(
+        None,
+        q_suf,
+        k_suf,
+        v_suf,
+        cache,
+        MetalAttentionMetadata([0, 1, 2], [3, 3], [[0, 1], [0, 2]]),
+    )
+    for idx in range(2):
+        full_k = torch.cat([prefix_k, k_suf[idx : idx + 1]], dim=0)
+        full_v = torch.cat([prefix_v, v_suf[idx : idx + 1]], dim=0)
+        expected = (
+            F.scaled_dot_product_attention(
+                q_suf[idx : idx + 1].transpose(0, 1).unsqueeze(0),
+                full_k.repeat_interleave(2, dim=1).transpose(0, 1).unsqueeze(0),
+                full_v.repeat_interleave(2, dim=1).transpose(0, 1).unsqueeze(0),
+                scale=0.5,
+            )
+            .squeeze(0)
+            .transpose(0, 1)
+            .reshape(-1)
+        )
+        torch.testing.assert_close(out[idx], expected)
+
+    # Writing to a block another request reads as prefix must still be rejected without mutation.
+    before = cache.clone()
+    with pytest.raises(ValueError, match="alias"):
+        impl.forward(
+            None,
+            q_suf,
+            k_suf,
+            v_suf,
+            cache,
+            MetalAttentionMetadata([0, 1, 2], [3, 2], [[0, 3], [0]]),
+        )
+    torch.testing.assert_close(cache, before, equal_nan=True)
+
+
 def test_noncontiguous_output_retains_copy_semantics():
     impl = MetalAttentionImpl(2, 4, 0.5, 1)
     q = torch.ones(2, 2, 4)

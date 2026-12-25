@@ -354,12 +354,14 @@ class QuantizedLinear(torch.nn.Module):
         raise TypeError("use QuantizedLinear.from_linear for explicit load-time construction")
 
     @classmethod
-    def from_linear(cls, linear, *, group_size=GROUP_SIZE, bits=8):
+    def from_linear(cls, linear, *, group_size=GROUP_SIZE, bits=8, check_finite=True):
         _group(group_size)
         _bits(bits)
         tensors = _linear(linear, mps=True, bits=bits)
         import mlx.core as mx
-        from vllm_metal.tensor_bridge import torch_to_mlx
+        from vllm_metal.tensor_bridge import mlx_to_torch, torch_to_mlx
+
+        from vllm_omni_metal.ops import aot_kernels
 
         module = cls.__new__(cls)
         torch.nn.Module.__init__(module)
@@ -372,6 +374,7 @@ class QuantizedLinear(torch.nn.Module):
         module.training = linear.training
         module.metrics = {"calls": 0, "rows": 0}
         module.source_bytes = int(sum(t.numel() * t.element_size() for t in tensors))
+        module._check_finite = bool(check_finite)
         with mx.stream(mx.gpu):
             shared_weight = torch_to_mlx(linear.weight)
             packed, scales, offsets = mx.quantize(
@@ -384,11 +387,32 @@ class QuantizedLinear(torch.nn.Module):
             mx.eval(*arrays, finite)
             if not bool(finite.item()):
                 raise ValueError("quantized affine data overflowed; original Linear is unchanged")
-        module._packed = packed
-        module._scales = scales
-        module._offsets = offsets
-        module._bias = bias
         module.storage_bytes = int(sum(array.nbytes for array in arrays))
+        if aot_kernels.has_quantized_matmul(module.dtype):
+            # Convert once at load time to owned MPS Torch tensors; zero MLX bridge in forward.
+            module._aot_backend = True
+            module._t_packed = (
+                mlx_to_torch(packed.view(mx.int32), module.device).clone().contiguous()
+            )
+            module._t_scales = mlx_to_torch(scales, module.device).clone().contiguous()
+            module._t_offsets = mlx_to_torch(offsets, module.device).clone().contiguous()
+            module._t_bias = (
+                None if linear.bias is None else linear.bias.detach().clone().contiguous()
+            )
+            module._packed = None
+            module._scales = None
+            module._offsets = None
+            module._bias = None
+        else:
+            module._aot_backend = False
+            module._packed = packed
+            module._scales = scales
+            module._offsets = offsets
+            module._bias = bias
+            module._t_packed = None
+            module._t_scales = None
+            module._t_offsets = None
+            module._t_bias = None
         return module
 
     def _apply(self, fn, recurse=True):
@@ -411,6 +435,33 @@ class QuantizedLinear(torch.nn.Module):
         rows = x.numel() // self.in_features
         if rows == 0:
             result = x.new_empty((*x.shape[:-1], self.out_features))
+        elif getattr(self, "_aot_backend", False):
+            from vllm_omni_metal.ops import aot_kernels
+
+            shared_flag = aot_kernels.current_quantized_nonfinite_flag()
+            if shared_flag is not None and shared_flag.device == self.device:
+                result = aot_kernels.quantized_matmul(
+                    x,
+                    self._t_packed,
+                    self._t_scales,
+                    self._t_offsets,
+                    bits=self.bits,
+                    bias=self._t_bias,
+                    nonfinite_flag=shared_flag,
+                )
+            else:
+                local_flag = torch.zeros(1, dtype=torch.int32, device=self.device)
+                result = aot_kernels.quantized_matmul(
+                    x,
+                    self._t_packed,
+                    self._t_scales,
+                    self._t_offsets,
+                    bits=self.bits,
+                    bias=self._t_bias,
+                    nonfinite_flag=local_flag,
+                )
+                if getattr(self, "_check_finite", True) and int(local_flag.item()) != 0:
+                    raise ValueError("activation and output must contain only finite values")
         else:
             import mlx.core as mx
             from vllm_metal.tensor_bridge import mlx_to_torch, torch_to_mlx

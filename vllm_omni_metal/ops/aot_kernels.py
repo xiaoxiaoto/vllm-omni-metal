@@ -9,6 +9,8 @@ import os
 import shutil
 import subprocess
 import tempfile
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import cache
 from pathlib import Path
 
@@ -18,7 +20,29 @@ import torch
 from vllm_omni_metal.ops.mps_attention import _check_artifact, _check_private_directory
 
 _SOURCE = Path(__file__).parents[1] / "_native/elementwise.metal"
+_QUANT_SOURCE = Path(__file__).parents[1] / "_native/quantized_matmul.metal"
 _SCALARS = {torch.float32: "float", torch.float16: "half", torch.bfloat16: "bfloat"}
+_QUANT_SCALARS = {torch.float16: "half", torch.bfloat16: "bfloat"}
+_QUANT_NONFINITE_FLAG: ContextVar[torch.Tensor | None] = ContextVar(
+    "omni_metal_quant_nonfinite_flag", default=None
+)
+
+
+def current_quantized_nonfinite_flag():
+    return _QUANT_NONFINITE_FLAG.get()
+
+
+@contextmanager
+def step_quantized_finite_scope(device):
+    """Share one 4-byte GPU non-finite flag across all AOT quantized layers in a step."""
+    flag = torch.zeros(1, dtype=torch.int32, device=device)
+    token = _QUANT_NONFINITE_FLAG.set(flag)
+    try:
+        yield flag
+    finally:
+        _QUANT_NONFINITE_FLAG.reset(token)
+    if int(flag.item()) != 0:
+        raise ValueError("activation and output must contain only finite values")
 
 
 def _artifact_path(dtype):
@@ -521,12 +545,219 @@ def qk_norm_rotary(query, key, query_weight, key_weight, freqs, query_eps=1e-6, 
     return q_out, k_out
 
 
+def _quant_artifact_path(dtype):
+    digest = hashlib.sha256(Path(__file__).read_bytes() + _QUANT_SOURCE.read_bytes())
+    digest.update(torch.__version__.encode())
+    return (
+        Path.home()
+        / ".cache/vllm-omni-metal/aot/quantized_matmul"
+        / digest.hexdigest()
+        / f"{_QUANT_SCALARS[dtype]}.metallib"
+    )
+
+
+@cache
+def _quant_library(dtype):
+    if dtype not in _QUANT_SCALARS:
+        return None
+    path = _quant_artifact_path(dtype)
+    if not path.exists() and not path.is_symlink():
+        return None
+    _check_artifact(path)
+    return torch.mps.load_metallib(path)
+
+
+def has_quantized_matmul(dtype):
+    return _quant_library(dtype) is not None
+
+
+def build_quantized_matmul_kernels():
+    """Offline, explicit Metal compiler invocation for affine group64 W4A16/W8A16."""
+    if (
+        psutil.virtual_memory().available < 3 * 1024**3
+        or shutil.disk_usage(Path.home()).free < 512 * 1024**2
+    ):
+        raise RuntimeError("quantized_matmul build requires 3 GiB headroom and 512 MiB disk")
+    if not shutil.which("xcrun"):
+        raise RuntimeError("quantized_matmul build requires an installed Apple Metal compiler")
+    found = subprocess.run(["xcrun", "--find", "metal"], capture_output=True, text=True, timeout=5)
+    if found.returncode:
+        raise RuntimeError("Apple Metal compiler unavailable; no tools are installed automatically")
+    for dtype, scalar in _QUANT_SCALARS.items():
+        path = _quant_artifact_path(dtype)
+        for directory in (path.parent.parent.parent, path.parent.parent, path.parent):
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _check_private_directory(directory)
+        with (path.parent / "build.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if path.exists() or path.is_symlink():
+                _check_artifact(path)
+                continue
+            with tempfile.TemporaryDirectory(prefix="build-", dir=path.parent) as temporary:
+                source = Path(temporary) / "quantized_matmul.metal"
+                air = Path(temporary) / "quantized_matmul.air"
+                target = Path(temporary) / "quantized_matmul.metallib"
+                source.write_text(f"#define QMV_ELT {scalar}\n" + _QUANT_SOURCE.read_text())
+                subprocess.run(
+                    [
+                        "xcrun",
+                        "metal",
+                        "-std=metal3.1",
+                        "-fno-fast-math",
+                        "-c",
+                        str(source),
+                        "-o",
+                        str(air),
+                    ],
+                    check=True,
+                    timeout=60,
+                )
+                subprocess.run(
+                    ["xcrun", "metallib", str(air), "-o", str(target)], check=True, timeout=60
+                )
+                os.replace(target, path)
+    _quant_library.cache_clear()
+    return _quant_artifact_path(torch.float16).parent
+
+
+def supports_quantized_matmul(x, w_packed, scales, offsets, *, bits, bias=None):
+    if bits not in (4, 8):
+        return False
+    if (
+        not isinstance(x, torch.Tensor)
+        or x.device.type != "mps"
+        or x.dtype not in _QUANT_SCALARS
+        or x.ndim < 1
+        or not x.is_contiguous()
+        or x.requires_grad
+    ):
+        return False
+    k = x.shape[-1]
+    if k <= 0 or k % 64 != 0:
+        return False
+    rows = x.numel() // k
+    if rows <= 0:
+        return False
+    packed_cols = k // (32 // bits)
+    num_groups = k // 64
+    if (
+        not isinstance(w_packed, torch.Tensor)
+        or w_packed.device != x.device
+        or w_packed.dtype not in (torch.int32, torch.uint32)
+        or w_packed.ndim != 2
+        or w_packed.shape[1] != packed_cols
+        or not w_packed.is_contiguous()
+    ):
+        return False
+    n = w_packed.shape[0]
+    if n <= 0:
+        return False
+    for tensor in (scales, offsets):
+        if (
+            not isinstance(tensor, torch.Tensor)
+            or tensor.device != x.device
+            or tensor.dtype != x.dtype
+            or tensor.shape != (n, num_groups)
+            or not tensor.is_contiguous()
+        ):
+            return False
+    if bias is not None and (
+        not isinstance(bias, torch.Tensor)
+        or bias.device != x.device
+        or bias.dtype != x.dtype
+        or bias.shape != (n,)
+        or not bias.is_contiguous()
+    ):
+        return False
+    return _quant_library(x.dtype) is not None
+
+
+def quantized_matmul(x, w_packed, scales, offsets, *, bits, bias=None, nonfinite_flag=None):
+    """Zero-bridge Torch-stream affine group64 W4A16/W8A16 linear projection."""
+    if not supports_quantized_matmul(x, w_packed, scales, offsets, bits=bits, bias=bias):
+        raise ValueError("unsupported quantized_matmul inputs or missing AOT artifact")
+    k = x.shape[-1]
+    rows = x.numel() // k
+    n = w_packed.shape[0]
+    result = torch.empty((*x.shape[:-1], n), dtype=x.dtype, device=x.device)
+    flag = nonfinite_flag
+    if flag is None:
+        flag = _QUANT_NONFINITE_FLAG.get()
+    if flag is None:
+        flag = torch.zeros(1, dtype=torch.int32, device=x.device)
+    lib = _quant_library(x.dtype)
+    if rows == 1:
+        kernel = lib.qmv_affine_w4_g64 if bits == 4 else lib.qmv_affine_w8_g64
+        groups_x = (n + 7) // 8
+        kernel(
+            x,
+            w_packed,
+            scales,
+            offsets,
+            scales if bias is None else bias,
+            result,
+            flag,
+            int(rows),
+            int(n),
+            int(k),
+            int(bias is not None),
+            threads=(groups_x * 64, 1),
+            group_size=(64, 1),
+        )
+    elif rows < 24:
+        kernel = lib.qmm_affine_w4_g64 if bits == 4 else lib.qmm_affine_w8_g64
+        groups_x = (n + 31) // 32
+        groups_y = (rows + 7) // 8
+        kernel(
+            x,
+            w_packed,
+            scales,
+            offsets,
+            scales if bias is None else bias,
+            result,
+            flag,
+            int(rows),
+            int(n),
+            int(k),
+            int(bias is not None),
+            threads=(groups_x * 128, groups_y),
+            group_size=(128, 1),
+        )
+    else:
+        kernel = lib.qmm_large_affine_w4_g64 if bits == 4 else lib.qmm_large_affine_w8_g64
+        groups_x = (n + 31) // 32
+        groups_y = (rows + 31) // 32
+        kernel(
+            x,
+            w_packed,
+            scales,
+            offsets,
+            scales if bias is None else bias,
+            result,
+            flag,
+            int(rows),
+            int(n),
+            int(k),
+            int(bias is not None),
+            threads=(groups_x * 128, groups_y),
+            group_size=(128, 1),
+        )
+    return result
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--diffusion", action="store_true", help="Also prepare diffusion rotary and norm fusions"
     )
+    parser.add_argument(
+        "--quantized",
+        action="store_true",
+        help="Also prepare Torch-stream affine group64 W4A16/W8A16 matmul kernels",
+    )
     args = parser.parse_args()
     print(build_elementwise_kernels())
     if args.diffusion:
         print(build_diffusion_kernels())
+    if args.quantized:
+        print(build_quantized_matmul_kernels())

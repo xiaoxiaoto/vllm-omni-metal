@@ -28,6 +28,9 @@ def config():
 
 def test_native_config_boundaries(config):
     validate_native_config(config)
+    config.cache_config.enable_prefix_caching = True
+    validate_native_config(config)
+    config.cache_config.enable_prefix_caching = False
     config.attention_config.backend = "FLASHINFER"
     with pytest.raises(ValueError, match="CUSTOM"):
         validate_native_config(config)

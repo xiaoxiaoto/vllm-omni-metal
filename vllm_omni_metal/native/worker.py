@@ -21,16 +21,18 @@ def validate_native_config(config):
     parallel = config.parallel_config
     if parallel.world_size != 1 or parallel.distributed_executor_backend not in (None, "uni"):
         raise NotImplementedError("native Metal requires single-device uni execution")
-    if config.lora_config or config.speculative_config or config.kv_transfer_config:
-        raise NotImplementedError(
-            "native Metal does not support LoRA, speculative or cross-engine KV transfer"
-        )
+    if config.lora_config or config.kv_transfer_config:
+        raise NotImplementedError("native Metal does not support LoRA or cross-engine KV transfer")
+    if config.speculative_config is not None:
+        method = getattr(config.speculative_config, "method", None)
+        if method != "ngram":
+            raise NotImplementedError(
+                f"native Metal speculative decoding currently supports method='ngram' only, got {method!r}"
+            )
     if config.model_config.dtype not in MetalOmniPlatform.supported_dtypes:
         raise ValueError("unsupported native Metal dtype")
     if config.model_config.quantization or config.cache_config.cache_dtype != "auto":
         raise NotImplementedError("native Metal requires unquantized model and KV weights")
-    if config.cache_config.enable_prefix_caching:
-        raise NotImplementedError("native Metal model-state prefix caching is not yet implemented")
     if config.scheduler_config.async_scheduling:
         raise NotImplementedError("native Metal requires synchronous scheduling")
     backend = config.attention_config.backend
@@ -155,6 +157,9 @@ class MetalNativeWorker(OmniWorkerMixin, WorkerBase):
 
     def execute_model(self, scheduler_output):
         return self.model_runner.execute_model(scheduler_output)
+
+    def take_draft_token_ids(self):
+        return self.model_runner.take_draft_token_ids()
 
     def update_max_model_len(self, max_model_len):
         if max_model_len <= 0:

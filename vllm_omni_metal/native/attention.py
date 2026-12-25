@@ -157,8 +157,11 @@ class MetalAttentionImpl(AttentionImpl):
                     raise ValueError("KV cache strides must not overlap")
                 span += (size - 1) * stride
         block_size = kv_cache.shape[2]
-        used_blocks = set()
+        seen_blocks = set()
+        written_blocks = set()
         # Validate the whole batch before mutating any shared cache page.
+        # Read-only prefix blocks may be shared across requests (prefix caching),
+        # but blocks written in this step must never alias within or across requests.
         for i, length in enumerate(lengths):
             if type(length) is not int or length <= 0 or length >= 2**31:
                 raise ValueError("sequence length must be a positive int32")
@@ -173,9 +176,16 @@ class MetalAttentionImpl(AttentionImpl):
                 type(block) is not int or block < 0 or block >= kv_cache.shape[1] for block in table
             ):
                 raise ValueError("block index outside KV allocation")
-            if len(set(table)) != len(table) or used_blocks.intersection(table):
+            if len(set(table)) != len(table):
                 raise ValueError("KV blocks must not alias within or across requests")
-            used_blocks.update(table)
+            prefix = length - count
+            first_written_page = prefix // block_size
+            req_readonly = table[:first_written_page]
+            req_written = table[first_written_page:]
+            if written_blocks.intersection(req_readonly) or seen_blocks.intersection(req_written):
+                raise ValueError("KV blocks must not alias within or across requests")
+            seen_blocks.update(table)
+            written_blocks.update(req_written)
         from vllm_omni_metal.ops.metal_attention import paged_attention, supports_paged_attention
 
         if supports_paged_attention(q, kv_cache):
